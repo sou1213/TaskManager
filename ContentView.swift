@@ -3,6 +3,12 @@ import PencilKit
 import Vision
 import StoreKit
 
+struct AppAlertMessage: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+}
+
 // ==========================================
 // StoreKit Manager
 // ==========================================
@@ -12,6 +18,7 @@ class StoreManager: ObservableObject {
     @Published var products: [Product] = []
     @Published var purchasedProductIDs: Set<String> = []
     @Published var isLoading = false
+    @Published var activeAlert: AppAlertMessage?
     
     // App Store Connectで設定するProduct ID
     let tipProductID = "com.yourapp.tip.small"
@@ -29,22 +36,45 @@ class StoreManager: ObservableObject {
             products = try await Product.products(for: [tipProductID])
         } catch {
             print("Failed to load products: \(error)")
+            activeAlert = AppAlertMessage(
+                title: "商品情報を読み込めませんでした",
+                message: "通信状態を確認して、しばらくしてからアプリを再起動してください。\n\n詳細: \(error.localizedDescription)"
+            )
         }
         isLoading = false
     }
     
-    func purchase(_ product: Product) async throws -> Bool {
-        let result = try await product.purchase()
-        
-        switch result {
-        case .success(let verification):
-            let transaction = try checkVerified(verification)
-            await transaction.finish()
-            await updatePurchasedProducts()
-            return true
-        case .userCancelled, .pending:
-            return false
-        @unknown default:
+    func purchase(_ product: Product) async -> Bool {
+        do {
+            let result = try await product.purchase()
+
+            switch result {
+            case .success(let verification):
+                let transaction = try checkVerified(verification)
+                await transaction.finish()
+                await updatePurchasedProducts()
+                return true
+            case .userCancelled:
+                return false
+            case .pending:
+                activeAlert = AppAlertMessage(
+                    title: "購入処理は保留中です",
+                    message: "承認などが完了すると購入が確定します。App Storeの状態をご確認ください。"
+                )
+                return false
+            @unknown default:
+                activeAlert = AppAlertMessage(
+                    title: "購入を完了できませんでした",
+                    message: "App Storeから不明な応答が返されました。しばらくしてからもう一度お試しください。"
+                )
+                return false
+            }
+        } catch {
+            print("Purchase failed: \(error)")
+            activeAlert = AppAlertMessage(
+                title: "購入を完了できませんでした",
+                message: "通信状態とApp Storeの設定を確認して、もう一度お試しください。\n\n詳細: \(error.localizedDescription)"
+            )
             return false
         }
     }
@@ -66,8 +96,12 @@ class StoreManager: ObservableObject {
         }
     }
     
-    enum StoreError: Error {
+    enum StoreError: LocalizedError {
         case failedVerification
+
+        var errorDescription: String? {
+            "購入情報の検証に失敗しました。"
+        }
     }
 }
 
@@ -113,6 +147,7 @@ class TaskManager: ObservableObject {
     @Published var tasks: [TaskItem] = []
     @Published var collapsedPeriods: Set<Period> = []
     @Published var currentTool: DrawingTool = .pen
+    @Published var activeAlert: AppAlertMessage?
     
     private var ocrTimers: [UUID: Timer] = [:]
     private let fileName = "tasks_v15.json"
@@ -139,12 +174,23 @@ class TaskManager: ObservableObject {
     func convertHandwrittenToDigitalText(from drawingData: Data, for taskID: UUID) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            guard let drawing = try? PKDrawing(data: drawingData) else { return }
+            let drawing: PKDrawing
+            do {
+                drawing = try PKDrawing(data: drawingData)
+            } catch {
+                self.presentError(
+                    title: "文字認識を開始できませんでした",
+                    message: "手書きデータを読み取れませんでした。描画し直してから、もう一度お試しください。",
+                    underlyingError: error
+                )
+                return
+            }
             
             if drawing.strokes.isEmpty {
                 DispatchQueue.main.async {
                     if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
                         self.tasks[index].recognizedText = ""
+                        self.saveTasks()
                     }
                 }
                 return
@@ -167,10 +213,31 @@ class TaskManager: ObservableObject {
                 drawingImage.draw(at: CGPoint(x: 10, y: 10))
             }
             
-            guard let cgImage = image.cgImage else { return }
+            guard let cgImage = image.cgImage else {
+                self.presentError(
+                    title: "文字認識に失敗しました",
+                    message: "手書き画像を作成できませんでした。描画は保存されています。"
+                )
+                return
+            }
             
             let request = VNRecognizeTextRequest { request, error in
-                guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
+                if let error = error {
+                    self.presentError(
+                        title: "文字認識に失敗しました",
+                        message: "描画は保存されています。しばらくしてから、もう一度手書き内容を編集してください。",
+                        underlyingError: error
+                    )
+                    return
+                }
+
+                guard let observations = request.results as? [VNRecognizedTextObservation] else {
+                    self.presentError(
+                        title: "文字認識に失敗しました",
+                        message: "認識結果を取得できませんでした。描画は保存されています。"
+                    )
+                    return
+                }
                 let resultText = observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
                 
                 DispatchQueue.main.async {
@@ -185,7 +252,15 @@ class TaskManager: ObservableObject {
             request.recognitionLevel = .accurate
             
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            try? handler.perform([request])
+            do {
+                try handler.perform([request])
+            } catch {
+                self.presentError(
+                    title: "文字認識に失敗しました",
+                    message: "描画は保存されています。しばらくしてから、もう一度手書き内容を編集してください。",
+                    underlyingError: error
+                )
+            }
         }
     }
     
@@ -305,16 +380,40 @@ class TaskManager: ObservableObject {
     }
     
     func saveTasks() {
-        if let data = try? JSONEncoder().encode(tasks) {
-            try? data.write(to: docDir.appendingPathComponent(fileName))
+        do {
+            let data = try JSONEncoder().encode(tasks)
+            try data.write(to: docDir.appendingPathComponent(fileName), options: .atomic)
+        } catch {
+            presentError(
+                title: "タスクを保存できませんでした",
+                message: "端末の空き容量とストレージへのアクセス状態を確認してください。直前の変更が次回起動時に失われる可能性があります。",
+                underlyingError: error
+            )
         }
     }
     
     func loadTasks() {
         let url = docDir.appendingPathComponent(fileName)
-        if let data = try? Data(contentsOf: url),
-           let arr = try? JSONDecoder().decode([TaskItem].self, from: data) {
-            tasks = arr
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+
+        do {
+            let data = try Data(contentsOf: url)
+            tasks = try JSONDecoder().decode([TaskItem].self, from: data)
+        } catch {
+            presentError(
+                title: "保存したタスクを読み込めませんでした",
+                message: "保存データは変更せずに残しています。アプリを再起動しても解決しない場合は、データが破損している可能性があります。",
+                underlyingError: error
+            )
+        }
+    }
+
+    private func presentError(title: String, message: String, underlyingError: Error? = nil) {
+        let detail = underlyingError.map { "\n\n詳細: \($0.localizedDescription)" } ?? ""
+        let alert = AppAlertMessage(title: title, message: message + detail)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.activeAlert = alert
         }
     }
 }
@@ -394,6 +493,20 @@ struct ContentView: View {
     @StateObject var storeManager = StoreManager()
     @State private var selectedTab = 0
     
+    private var activeErrorAlert: Binding<AppAlertMessage?> {
+        Binding(
+            get: { store.activeAlert ?? storeManager.activeAlert },
+            set: { newValue in
+                guard newValue == nil else { return }
+                if store.activeAlert != nil {
+                    store.activeAlert = nil
+                } else {
+                    storeManager.activeAlert = nil
+                }
+            }
+        )
+    }
+
     var body: some View {
         NavigationSplitView {
             List {
@@ -441,6 +554,13 @@ struct ContentView: View {
             default:
                 TodayView(store: store)
             }
+        }
+        .alert(item: activeErrorAlert) { alert in
+            Alert(
+                title: Text(alert.title),
+                message: Text(alert.message),
+                dismissButton: .default(Text("OK"))
+            )
         }
     }
 }
@@ -609,13 +729,9 @@ struct SettingsView: View {
                         Button {
                             isPurchasing = true
                             Task {
-                                do {
-                                    let success = try await storeManager.purchase(product)
-                                    if success {
-                                        showThankYou = true
-                                    }
-                                } catch {
-                                    print("Purchase failed: \(error)")
+                                let success = await storeManager.purchase(product)
+                                if success {
+                                    showThankYou = true
                                 }
                                 isPurchasing = false
                             }
