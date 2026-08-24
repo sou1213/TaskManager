@@ -118,6 +118,16 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var endDate: Date = Date()
     var height: CGFloat = 120
     var recognizedText: String = ""
+    var carryoverGroupID: UUID? = nil
+    var carriedFromDate: Date? = nil
+
+    var seriesID: UUID {
+        carryoverGroupID ?? id
+    }
+
+    var isCarriedOver: Bool {
+        carriedFromDate != nil
+    }
 }
 
 enum Period: String, CaseIterable {
@@ -130,6 +140,14 @@ enum Period: String, CaseIterable {
         case .morning: return "sunrise.fill"
         case .afternoon: return "sun.max.fill"
         case .night: return "moon.fill"
+        }
+    }
+
+    var defaultHour: Int {
+        switch self {
+        case .morning: return 9
+        case .afternoon: return 13
+        case .night: return 19
         }
     }
 }
@@ -148,11 +166,15 @@ class TaskManager: ObservableObject {
     @Published var collapsedPeriods: Set<Period> = []
     @Published var currentTool: DrawingTool = .pen
     @Published var activeAlert: AppAlertMessage?
+    @Published var isCompletedCollapsed = true
     
     private var ocrTimers: [UUID: Timer] = [:]
     private let fileName = "tasks_v15.json"
     
-    init() { loadTasks() }
+    init() {
+        loadTasks()
+        performDailyRollover()
+    }
     
     func toggleCollapse(for period: Period) {
         withAnimation {
@@ -263,11 +285,30 @@ class TaskManager: ObservableObject {
             }
         }
     }
+
+    func toggleCompletedCollapse() {
+        withAnimation {
+            isCompletedCollapsed.toggle()
+        }
+    }
     
-    func addTask() {
-        let now = Date()
-        let end = Calendar.current.date(byAdding: .hour, value: 1, to: now) ?? now
-        let task = TaskItem(startDate: now, endDate: end)
+    func addTask(in period: Period, referenceDate: Date = Date()) {
+        let calendar = Calendar.current
+        let start: Date
+
+        if getPeriod(referenceDate) == period {
+            start = referenceDate
+        } else {
+            start = calendar.date(
+                bySettingHour: period.defaultHour,
+                minute: 0,
+                second: 0,
+                of: referenceDate
+            ) ?? referenceDate
+        }
+
+        let end = calendar.date(byAdding: .hour, value: 1, to: start) ?? referenceDate
+        let task = TaskItem(startDate: start, endDate: end)
         withAnimation { tasks.append(task) }
         saveTasks()
     }
@@ -292,22 +333,18 @@ class TaskManager: ObservableObject {
         }
     }
     
-    // 履歴削除（今日と重要タスクを含む日付は除外）
+    // 履歴削除（今日のタスクは除外）
     func deleteOldTasks() {
         let today = Calendar.current.startOfDay(for: Date())
-        
-        // 重要タスクを含む日付を取得
-        let datesWithImportantTasks = Set(tasks.filter { $0.isImportant }.map {
-            Calendar.current.startOfDay(for: $0.startDate)
-        })
-        
-        // 削除対象: 今日以外かつ重要タスクを含まない日付のタスク
+
+        let deletedIDs = Set(tasks.filter {
+            Calendar.current.startOfDay(for: $0.startDate) < today
+        }.map(\.id))
+        deletedIDs.forEach { ocrTimers[$0]?.invalidate() }
+
         withAnimation {
             tasks.removeAll { task in
-                let taskDate = Calendar.current.startOfDay(for: task.startDate)
-                let isToday = taskDate == today
-                let hasImportantOnSameDay = datesWithImportantTasks.contains(taskDate)
-                return !isToday && !hasImportantOnSameDay
+                Calendar.current.startOfDay(for: task.startDate) < today
             }
         }
         saveTasks()
@@ -315,15 +352,8 @@ class TaskManager: ObservableObject {
     
     var deletableTaskCount: Int {
         let today = Calendar.current.startOfDay(for: Date())
-        let datesWithImportantTasks = Set(tasks.filter { $0.isImportant }.map {
-            Calendar.current.startOfDay(for: $0.startDate)
-        })
-        
-        return tasks.filter { task in
-            let taskDate = Calendar.current.startOfDay(for: task.startDate)
-            let isToday = taskDate == today
-            let hasImportantOnSameDay = datesWithImportantTasks.contains(taskDate)
-            return !isToday && !hasImportantOnSameDay
+        return tasks.filter {
+            Calendar.current.startOfDay(for: $0.startDate) < today
         }.count
     }
     
@@ -347,16 +377,32 @@ class TaskManager: ObservableObject {
         saveTasks()
     }
     
-    func tasksFor(date: Date, period: Period, search: String = "") -> [TaskItem] {
+    func tasksFor(
+        date: Date,
+        period: Period,
+        search: String = "",
+        completionState: Bool? = nil,
+        prioritizeImportant: Bool = false
+    ) -> [TaskItem] {
         tasks.filter { t in
             Calendar.current.isDate(t.startDate, inSameDayAs: date) &&
             getPeriod(t.startDate) == period &&
+            (completionState == nil || t.isCompleted == completionState) &&
             (search.isEmpty || t.recognizedText.localizedCaseInsensitiveContains(search))
-        }.sorted { $0.startDate < $1.startDate }
+        }.sorted { first, second in
+            if prioritizeImportant && first.isImportant != second.isImportant {
+                return first.isImportant && !second.isImportant
+            }
+            return first.startDate < second.startDate
+        }
     }
-    
-    var importantTasks: [TaskItem] {
-        tasks.filter { $0.isImportant }.sorted { $0.startDate < $1.startDate }
+
+    func completedTasksFor(date: Date, search: String = "") -> [TaskItem] {
+        tasks.filter { task in
+            Calendar.current.isDate(task.startDate, inSameDayAs: date) &&
+            task.isCompleted &&
+            (search.isEmpty || task.recognizedText.localizedCaseInsensitiveContains(search))
+        }.sorted { $0.startDate < $1.startDate }
     }
     
     var pastDates: [Date] {
@@ -373,6 +419,51 @@ class TaskManager: ObservableObject {
         if h < 12 { return .morning }
         if h < 18 { return .afternoon }
         return .night
+    }
+
+    func performDailyRollover(referenceDate: Date = Date()) {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: referenceDate)
+        let groupedTasks = Dictionary(grouping: tasks, by: \.seriesID)
+        var carriedTasks: [TaskItem] = []
+
+        for (seriesID, records) in groupedTasks {
+            guard let latest = records.max(by: { $0.startDate < $1.startDate }) else { continue }
+            let latestDay = calendar.startOfDay(for: latest.startDate)
+
+            guard latestDay < today, !latest.isCompleted else { continue }
+            guard !records.contains(where: {
+                calendar.isDate($0.startDate, inSameDayAs: today)
+            }) else { continue }
+
+            let time = calendar.dateComponents([.hour, .minute, .second], from: latest.startDate)
+            let start = calendar.date(
+                bySettingHour: time.hour ?? 0,
+                minute: time.minute ?? 0,
+                second: time.second ?? 0,
+                of: today
+            ) ?? today
+            let duration = max(latest.endDate.timeIntervalSince(latest.startDate), 0)
+            let end = start.addingTimeInterval(duration)
+
+            carriedTasks.append(TaskItem(
+                drawingData: latest.drawingData,
+                isCompleted: false,
+                isImportant: latest.isImportant,
+                startDate: start,
+                endDate: end,
+                height: latest.height,
+                recognizedText: latest.recognizedText,
+                carryoverGroupID: seriesID,
+                carriedFromDate: latestDay
+            ))
+        }
+
+        guard !carriedTasks.isEmpty else { return }
+        withAnimation {
+            tasks.append(contentsOf: carriedTasks)
+        }
+        saveTasks()
     }
     
     private var docDir: URL {
@@ -488,10 +579,17 @@ struct CanvasView: UIViewRepresentable {
 // Views
 // ==========================================
 
+enum SidebarDestination: Hashable {
+    case today
+    case history(Date)
+    case settings
+}
+
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject var store = TaskManager()
     @StateObject var storeManager = StoreManager()
-    @State private var selectedTab = 0
+    @State private var selectedDestination: SidebarDestination = .today
     
     private var activeErrorAlert: Binding<AppAlertMessage?> {
         Binding(
@@ -511,48 +609,39 @@ struct ContentView: View {
         NavigationSplitView {
             List {
                 Section("メイン") {
-                    Button { selectedTab = 0 } label: {
+                    Button { selectedDestination = .today } label: {
                         Label("今日", systemImage: "calendar")
-                    }
-                    Button { selectedTab = 1 } label: {
-                        HStack {
-                            Label("重要", systemImage: "star.fill")
-                            Spacer()
-                            if !store.importantTasks.isEmpty {
-                                Text("\(store.importantTasks.count)")
-                                    .font(.caption.bold())
-                                    .padding(5)
-                                    .background(Color.orange)
-                                    .foregroundColor(.white)
-                                    .clipShape(Circle())
-                            }
-                        }
                     }
                 }
                 if !store.pastDates.isEmpty {
                     Section("履歴") {
                         ForEach(store.pastDates, id: \.self) { date in
-                            Text(date.formatted(date: .abbreviated, time: .omitted))
+                            Button {
+                                selectedDestination = .history(date)
+                            } label: {
+                                Label(
+                                    date.formatted(date: .abbreviated, time: .omitted),
+                                    systemImage: "clock.arrow.circlepath"
+                                )
+                            }
                         }
                     }
                 }
                 Section {
-                    Button { selectedTab = 2 } label: {
+                    Button { selectedDestination = .settings } label: {
                         Label("設定", systemImage: "gear")
                     }
                 }
             }
             .navigationTitle("メニュー")
         } detail: {
-            switch selectedTab {
-            case 0:
+            switch selectedDestination {
+            case .today:
                 TodayView(store: store)
-            case 1:
-                ImportantView(store: store)
-            case 2:
+            case .history(let date):
+                HistoryView(store: store, date: date)
+            case .settings:
                 SettingsView(store: store, storeManager: storeManager)
-            default:
-                TodayView(store: store)
             }
         }
         .alert(item: activeErrorAlert) { alert in
@@ -561,6 +650,11 @@ struct ContentView: View {
                 message: Text(alert.message),
                 dismissButton: .default(Text("OK"))
             )
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                store.performDailyRollover()
+            }
         }
     }
 }
@@ -579,6 +673,7 @@ struct TodayView: View {
                         PeriodSection(store: store, period: period, search: search)
                             .id("\(period.rawValue)-\(search)")
                     }
+                    CompletedSection(store: store, search: search)
                 }
                 .padding(.vertical)
                 .padding(.bottom, 100)
@@ -594,16 +689,6 @@ struct TodayView: View {
                         .clipShape(Circle())
                         .shadow(radius: 3)
                 }
-                
-                Button { store.addTask() } label: {
-                    Image(systemName: "plus")
-                        .font(.title.bold())
-                        .foregroundColor(.white)
-                        .frame(width: 60, height: 60)
-                        .background(Color.blue)
-                        .clipShape(Circle())
-                        .shadow(radius: 5)
-                }
             }
             .padding(24)
         }
@@ -618,7 +703,13 @@ struct PeriodSection: View {
     let search: String
     
     var tasks: [TaskItem] {
-        store.tasksFor(date: Date(), period: period, search: search)
+        store.tasksFor(
+            date: Date(),
+            period: period,
+            search: search,
+            completionState: false,
+            prioritizeImportant: true
+        )
     }
     
     var isCollapsed: Bool {
@@ -627,23 +718,38 @@ struct PeriodSection: View {
     
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button {
-                store.toggleCollapse(for: period)
-            } label: {
-                HStack {
-                    Image(systemName: period.icon).foregroundColor(.orange)
-                    Text(period.rawValue).font(.title3.bold())
-                    Spacer()
-                    Text("\(tasks.count)").font(.caption).foregroundColor(.secondary)
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption).foregroundColor(.secondary)
+            HStack {
+                Button {
+                    store.toggleCollapse(for: period)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: period.icon).foregroundColor(.orange)
+                        Text(period.rawValue).font(.title3.bold())
+                        Text("\(tasks.count)").font(.caption).foregroundColor(.secondary)
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    store.addTask(in: period)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.headline.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.blue)
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel("\(period.rawValue)の予定を追加")
             }
-            .buttonStyle(.plain)
-            
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+
             if !isCollapsed {
                 ForEach(tasks) { task in
                     TaskRowView(task: task, store: store)
@@ -653,30 +759,85 @@ struct PeriodSection: View {
     }
 }
 
-struct ImportantView: View {
+struct CompletedSection: View {
     @ObservedObject var store: TaskManager
-    
+    let search: String
+
+    var tasks: [TaskItem] {
+        store.completedTasksFor(date: Date(), search: search)
+    }
+
     var body: some View {
-        ZStack {
-            Color(UIColor.systemGroupedBackground).ignoresSafeArea()
-            
-            if store.importantTasks.isEmpty {
-                VStack {
-                    Image(systemName: "star.slash").font(.largeTitle).foregroundColor(.gray)
-                    Text("重要タスクはありません").foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                store.toggleCompletedCollapse()
+            } label: {
+                HStack {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                    Text("完了済み").font(.title3.bold())
+                    Spacer()
+                    Text("\(tasks.count)").font(.caption).foregroundColor(.secondary)
+                    Image(systemName: store.isCompletedCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption).foregroundColor(.secondary)
                 }
-            } else {
-                ScrollView {
-                    VStack(spacing: 12) {
-                        ForEach(store.importantTasks) { task in
-                            TaskRowView(task: task, store: store)
-                        }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !store.isCompletedCollapsed {
+                if tasks.isEmpty {
+                    Text("完了した予定はありません")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding()
+                } else {
+                    ForEach(tasks) { task in
+                        TaskRowView(task: task, store: store)
                     }
-                    .padding()
                 }
             }
         }
-        .navigationTitle("重要")
+    }
+}
+
+struct HistoryView: View {
+    @ObservedObject var store: TaskManager
+    let date: Date
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemGroupedBackground).ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 20) {
+                    ForEach(Period.allCases, id: \.self) { period in
+                        let periodTasks = store.tasksFor(date: date, period: period)
+                        if !periodTasks.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Image(systemName: period.icon).foregroundColor(.orange)
+                                    Text(period.rawValue).font(.title3.bold())
+                                    Spacer()
+                                    Text("\(periodTasks.count)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.horizontal)
+
+                                ForEach(periodTasks) { task in
+                                    TaskRowView(task: task, store: store, isReadOnly: true)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical)
+            }
+        }
+        .navigationTitle(date.formatted(date: .long, time: .omitted))
     }
 }
 
@@ -699,7 +860,7 @@ struct SettingsView: View {
                         .background(Color.blue.opacity(0.1))
                         .cornerRadius(12)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("手書きタスクマネージャー")
+                        Text("手書き一日計画")
                             .font(.headline)
                         Text("バージョン 1.0.0")
                             .font(.caption)
@@ -785,7 +946,7 @@ struct SettingsView: View {
             } header: {
                 Text("データ管理")
             } footer: {
-                Text("今日のタスクと重要タスクを含む日付は削除されません")
+                Text("今日の予定は削除されません")
             }
             
             // クレジット
@@ -814,15 +975,17 @@ struct SettingsView: View {
 struct TaskRowView: View {
     let task: TaskItem
     @ObservedObject var store: TaskManager
+    let isReadOnly: Bool
     @State private var showTimePicker = false
     @State private var tempStart = Date()
     @State private var tempEnd = Date()
     @State private var localDrawingData: Data
     @State private var pulseScale: CGFloat = 1.0
     
-    init(task: TaskItem, store: TaskManager) {
+    init(task: TaskItem, store: TaskManager, isReadOnly: Bool = false) {
         self.task = task
         self.store = store
+        self.isReadOnly = isReadOnly
         self._localDrawingData = State(initialValue: task.drawingData)
     }
     
@@ -841,6 +1004,7 @@ struct TaskRowView: View {
                 
                 // チェックマーク
                 Button {
+                    guard !isReadOnly else { return }
                     if !task.isCompleted {
                         // パルスエフェクト発動
                         pulseScale = 1.0
@@ -860,12 +1024,14 @@ struct TaskRowView: View {
                         .scaleEffect(pulseScale > 1.0 ? 1.2 : 1.0)
                         .animation(.spring(response: 0.3, dampingFraction: 0.5), value: pulseScale)
                 }
+                .disabled(isReadOnly)
             }
             .frame(width: 40, height: 40)
             .padding(.top, 8)
             
             VStack(alignment: .leading, spacing: 6) {
                 Button {
+                    guard !isReadOnly else { return }
                     tempStart = task.startDate
                     tempEnd = task.endDate
                     showTimePicker = true
@@ -877,10 +1043,20 @@ struct TaskRowView: View {
                         if task.isImportant {
                             Image(systemName: "star.fill").foregroundColor(.orange).font(.caption)
                         }
+                        if task.isCarriedOver {
+                            Text("繰越")
+                                .font(.caption2.bold())
+                                .foregroundColor(.blue)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
                     }
                     .font(.caption)
                     .foregroundColor(.blue)
                 }
+                .disabled(isReadOnly)
                 
                 ZStack(alignment: .bottomLeading) {
                     RoundedRectangle(cornerRadius: 12)
@@ -889,12 +1065,14 @@ struct TaskRowView: View {
                     CanvasView(
                         data: $localDrawingData,
                         tool: store.currentTool,
-                        isCompleted: task.isCompleted,
+                        isCompleted: task.isCompleted || isReadOnly,
                         onUpdate: { newData in
+                            guard !isReadOnly else { return }
                             localDrawingData = newData
                             store.updateDrawing(id: task.id, data: newData)
                         },
                         onDoubleTap: {
+                            guard !isReadOnly else { return }
                             store.toggleTool()
                         }
                     )
@@ -914,23 +1092,25 @@ struct TaskRowView: View {
                 .frame(height: task.height)
             }
             
-            Menu {
-                Button {
-                    store.toggleImportance(task)
+            if !isReadOnly {
+                Menu {
+                    Button {
+                        store.toggleImportance(task)
+                    } label: {
+                        Label(task.isImportant ? "重要を解除" : "重要にする",
+                              systemImage: task.isImportant ? "star.slash" : "star")
+                    }
+                    Button(role: .destructive) {
+                        store.delete(task)
+                    } label: {
+                        Label("削除", systemImage: "trash")
+                    }
                 } label: {
-                    Label(task.isImportant ? "重要を解除" : "重要にする",
-                          systemImage: task.isImportant ? "star.slash" : "star")
+                    Image(systemName: "ellipsis")
+                        .font(.headline)
+                        .foregroundColor(.gray)
+                        .padding(8)
                 }
-                Button(role: .destructive) {
-                    store.delete(task)
-                } label: {
-                    Label("削除", systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.headline)
-                    .foregroundColor(.gray)
-                    .padding(8)
             }
         }
         .padding()
