@@ -2,6 +2,7 @@ import SwiftUI
 import PencilKit
 import Vision
 import StoreKit
+import UniformTypeIdentifiers
 
 struct AppAlertMessage: Identifiable {
     let id = UUID()
@@ -127,6 +128,119 @@ struct TaskItem: Identifiable, Codable, Hashable {
 
     var isCarriedOver: Bool {
         carriedFromDate != nil
+    }
+}
+
+struct PlannerBackup: Codable {
+    static let supportedVersion = 1
+
+    let version: Int
+    let createdAt: Date
+    let tasks: [TaskItem]
+
+    init(version: Int = supportedVersion, createdAt: Date = Date(), tasks: [TaskItem]) {
+        self.version = version
+        self.createdAt = createdAt
+        self.tasks = tasks
+    }
+
+    func validate() throws {
+        guard version == Self.supportedVersion else {
+            throw PlannerBackupError.unsupportedVersion(version)
+        }
+
+        var taskIDs = Set<UUID>()
+        for (index, task) in tasks.enumerated() {
+            guard taskIDs.insert(task.id).inserted else {
+                throw PlannerBackupError.invalidTask(
+                    index: index + 1,
+                    reason: "同じIDの予定が重複しています。"
+                )
+            }
+            guard task.height.isFinite, task.height > 0 else {
+                throw PlannerBackupError.invalidTask(
+                    index: index + 1,
+                    reason: "手書き欄の高さが正しくありません。"
+                )
+            }
+            guard task.endDate >= task.startDate else {
+                throw PlannerBackupError.invalidTask(
+                    index: index + 1,
+                    reason: "終了時刻が開始時刻より前です。"
+                )
+            }
+
+            if !task.drawingData.isEmpty {
+                do {
+                    _ = try PKDrawing(data: task.drawingData)
+                } catch {
+                    throw PlannerBackupError.invalidTask(
+                        index: index + 1,
+                        reason: "手書きデータを読み取れません。"
+                    )
+                }
+            }
+        }
+    }
+}
+
+enum PlannerBackupError: LocalizedError {
+    case invalidFormat
+    case unsupportedVersion(Int)
+    case invalidTask(index: Int, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidFormat:
+            return "手書き一日計画のバックアップ形式ではありません。"
+        case .unsupportedVersion(let version):
+            return "バックアップのバージョン \(version) には対応していません。"
+        case .invalidTask(let index, let reason):
+            return "\(index)件目の予定が不正です。\(reason)"
+        }
+    }
+}
+
+struct PlannerBackupDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+
+    let backup: PlannerBackup
+
+    init(backup: PlannerBackup) {
+        self.backup = backup
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw PlannerBackupError.invalidFormat
+        }
+        backup = try Self.decode(data)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        try backup.validate()
+        return FileWrapper(regularFileWithContents: try Self.encode(backup))
+    }
+
+    static func decode(_ data: Data) throws -> PlannerBackup {
+        let backup: PlannerBackup
+        do {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            backup = try decoder.decode(PlannerBackup.self, from: data)
+        } catch {
+            throw PlannerBackupError.invalidFormat
+        }
+
+        try backup.validate()
+        return backup
+    }
+
+    private static func encode(_ backup: PlannerBackup) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(backup)
     }
 }
 
@@ -348,6 +462,32 @@ class TaskManager: ObservableObject {
             }
         }
         saveTasks()
+    }
+
+    func makeBackup() -> PlannerBackup {
+        PlannerBackup(tasks: tasks)
+    }
+
+    func restoreTasks(from backup: PlannerBackup) throws {
+        try backup.validate()
+
+        let data = try JSONEncoder().encode(backup.tasks)
+        try data.write(to: docDir.appendingPathComponent(fileName), options: .atomic)
+
+        ocrTimers.values.forEach { $0.invalidate() }
+        ocrTimers.removeAll()
+        withAnimation {
+            tasks = backup.tasks
+        }
+        performDailyRollover()
+    }
+
+    func reportBackupError(_ error: Error) {
+        presentError(
+            title: "バックアップを処理できませんでした",
+            message: "現在の予定は変更していません。ファイルを確認して、もう一度お試しください。",
+            underlyingError: error
+        )
     }
     
     var deletableTaskCount: Int {
@@ -991,12 +1131,45 @@ struct HistoryView: View {
     }
 }
 
+private enum SettingsAlert: Identifiable {
+    case thankYou
+    case deleteHistory
+    case confirmRestore
+    case exportSucceeded
+    case restoreSucceeded(Int)
+
+    var id: String {
+        switch self {
+        case .thankYou: return "thankYou"
+        case .deleteHistory: return "deleteHistory"
+        case .confirmRestore: return "confirmRestore"
+        case .exportSucceeded: return "exportSucceeded"
+        case .restoreSucceeded(let count): return "restoreSucceeded-\(count)"
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var store: TaskManager
     @ObservedObject var storeManager: StoreManager
-    @State private var showThankYou = false
+    @State private var activeAlert: SettingsAlert?
     @State private var isPurchasing = false
-    @State private var showDeleteConfirmation = false
+    @State private var isExportingBackup = false
+    @State private var isImportingBackup = false
+    @State private var backupDocument: PlannerBackupDocument?
+    @State private var pendingRestore: PlannerBackup?
+
+    private static let backupDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    private var backupFileName: String {
+        "handwritten-daily-planner-\(Self.backupDateFormatter.string(from: Date()))"
+    }
     
     var body: some View {
         Form {
@@ -1042,7 +1215,7 @@ struct SettingsView: View {
                             Task {
                                 let success = await storeManager.purchase(product)
                                 if success {
-                                    showThankYou = true
+                                    activeAlert = .thankYou
                                 }
                                 isPurchasing = false
                             }
@@ -1079,8 +1252,21 @@ struct SettingsView: View {
             
             // データ管理
             Section {
+                Button {
+                    backupDocument = PlannerBackupDocument(backup: store.makeBackup())
+                    isExportingBackup = true
+                } label: {
+                    Label("バックアップを書き出す", systemImage: "square.and.arrow.up")
+                }
+
+                Button {
+                    isImportingBackup = true
+                } label: {
+                    Label("バックアップから復元", systemImage: "square.and.arrow.down")
+                }
+
                 Button(role: .destructive) {
-                    showDeleteConfirmation = true
+                    activeAlert = .deleteHistory
                 } label: {
                     HStack {
                         Image(systemName: "trash")
@@ -1096,7 +1282,7 @@ struct SettingsView: View {
             } header: {
                 Text("データ管理")
             } footer: {
-                Text("今日の予定は削除されません")
+                Text("バックアップはiCloud Driveなどに手動保存できます。履歴削除では今日の予定は削除されません。")
             }
             
             // クレジット
@@ -1107,19 +1293,104 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("設定")
-        .alert("ありがとうございます！", isPresented: $showThankYou) {
-            Button("OK", role: .cancel) { }
-        } message: {
-            Text("開発者を支援していただき、誠にありがとうございます！")
-        }
-        .alert("履歴を削除しますか？", isPresented: $showDeleteConfirmation) {
-            Button("キャンセル", role: .cancel) { }
-            Button("削除", role: .destructive) {
-                store.deleteOldTasks()
+        .fileExporter(
+            isPresented: $isExportingBackup,
+            document: backupDocument,
+            contentType: .json,
+            defaultFilename: backupFileName
+        ) { result in
+            backupDocument = nil
+            switch result {
+            case .success:
+                activeAlert = .exportSucceeded
+            case .failure(let error):
+                if !isUserCancellation(error) {
+                    store.reportBackupError(error)
+                }
             }
-        } message: {
-            Text("\(store.deletableTaskCount)件のタスクが削除されます。この操作は取り消せません。")
         }
+        .fileImporter(
+            isPresented: $isImportingBackup,
+            allowedContentTypes: [.json]
+        ) { result in
+            switch result {
+            case .success(let url):
+                do {
+                    let hasSecurityAccess = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if hasSecurityAccess {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+
+                    let data = try Data(contentsOf: url)
+                    pendingRestore = try PlannerBackupDocument.decode(data)
+                    activeAlert = .confirmRestore
+                } catch {
+                    pendingRestore = nil
+                    store.reportBackupError(error)
+                }
+            case .failure(let error):
+                if !isUserCancellation(error) {
+                    store.reportBackupError(error)
+                }
+            }
+        }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .thankYou:
+                return Alert(
+                    title: Text("ありがとうございます！"),
+                    message: Text("開発者を支援していただき、誠にありがとうございます！"),
+                    dismissButton: .default(Text("OK"))
+                )
+            case .deleteHistory:
+                return Alert(
+                    title: Text("履歴を削除しますか？"),
+                    message: Text("\(store.deletableTaskCount)件のタスクが削除されます。この操作は取り消せません。"),
+                    primaryButton: .destructive(Text("削除")) {
+                        store.deleteOldTasks()
+                    },
+                    secondaryButton: .cancel(Text("キャンセル"))
+                )
+            case .confirmRestore:
+                return Alert(
+                    title: Text("バックアップを復元しますか？"),
+                    message: Text("バックアップ内の\(pendingRestore?.tasks.count ?? 0)件で、現在の予定をすべて置き換えます。"),
+                    primaryButton: .destructive(Text("全置換")) {
+                        guard let backup = pendingRestore else { return }
+                        do {
+                            try store.restoreTasks(from: backup)
+                            pendingRestore = nil
+                            activeAlert = .restoreSucceeded(backup.tasks.count)
+                        } catch {
+                            pendingRestore = nil
+                            store.reportBackupError(error)
+                        }
+                    },
+                    secondaryButton: .cancel(Text("キャンセル")) {
+                        pendingRestore = nil
+                    }
+                )
+            case .exportSucceeded:
+                return Alert(
+                    title: Text("バックアップを書き出しました"),
+                    message: Text("選択した保存先にJSONファイルを保存しました。"),
+                    dismissButton: .default(Text("OK"))
+                )
+            case .restoreSucceeded(let count):
+                return Alert(
+                    title: Text("バックアップを復元しました"),
+                    message: Text("\(count)件の予定でデータを置き換えました。"),
+                    dismissButton: .default(Text("OK"))
+                )
+            }
+        }
+    }
+
+    private func isUserCancellation(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError
     }
 }
 struct TaskRowView: View {
@@ -1284,6 +1555,11 @@ struct TaskRowView: View {
         }
         .padding(.horizontal)
         .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+        .onChange(of: task.drawingData) { newDrawingData in
+            if localDrawingData != newDrawingData {
+                localDrawingData = newDrawingData
+            }
+        }
         .sheet(isPresented: $showTimePicker) {
             VStack(spacing: 0) {
                 HStack {
