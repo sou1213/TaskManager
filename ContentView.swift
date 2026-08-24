@@ -513,21 +513,108 @@ class TaskManager: ObservableObject {
 // Canvas（シンプル版：PKToolPickerなし + ダブルタップ対応）
 // ==========================================
 
+private final class WeakCanvasReference {
+    weak var canvas: PKCanvasView?
+
+    init(_ canvas: PKCanvasView) {
+        self.canvas = canvas
+    }
+}
+
+private final class TaskCanvasView: PKCanvasView {
+    private let taskUndoManager = UndoManager()
+
+    override var undoManager: UndoManager? {
+        taskUndoManager
+    }
+}
+
+final class CanvasSessionController: ObservableObject {
+    @Published private(set) var activeTaskID: UUID?
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
+
+    private var canvases: [UUID: WeakCanvasReference] = [:]
+
+    func register(_ canvas: PKCanvasView, for taskID: UUID) {
+        canvases[taskID] = WeakCanvasReference(canvas)
+    }
+
+    func unregister(_ canvas: PKCanvasView, for taskID: UUID) {
+        guard canvases[taskID]?.canvas === canvas else { return }
+        canvases.removeValue(forKey: taskID)
+        if activeTaskID == taskID {
+            activeTaskID = nil
+            canUndo = false
+            canRedo = false
+        }
+    }
+
+    func activate(_ canvas: PKCanvasView, for taskID: UUID) {
+        register(canvas, for: taskID)
+        activeTaskID = taskID
+        canvas.becomeFirstResponder()
+        refreshAvailability()
+    }
+
+    func drawingDidChange(for taskID: UUID) {
+        guard activeTaskID == taskID else { return }
+        refreshAvailability()
+    }
+
+    func undo() {
+        guard let canvas = activeCanvas else {
+            clearUnavailableCanvas()
+            return
+        }
+        canvas.undoManager?.undo()
+        refreshAvailability()
+    }
+
+    func redo() {
+        guard let canvas = activeCanvas else {
+            clearUnavailableCanvas()
+            return
+        }
+        canvas.undoManager?.redo()
+        refreshAvailability()
+    }
+
+    private var activeCanvas: PKCanvasView? {
+        guard let activeTaskID else { return nil }
+        return canvases[activeTaskID]?.canvas
+    }
+
+    private func refreshAvailability() {
+        canUndo = activeCanvas?.undoManager?.canUndo ?? false
+        canRedo = activeCanvas?.undoManager?.canRedo ?? false
+    }
+
+    private func clearUnavailableCanvas() {
+        activeTaskID = nil
+        canUndo = false
+        canRedo = false
+    }
+}
+
 struct CanvasView: UIViewRepresentable {
+    let taskID: UUID
     @Binding var data: Data
     var tool: DrawingTool
     var isCompleted: Bool
+    var sessionController: CanvasSessionController?
     var onUpdate: (Data) -> Void
     var onDoubleTap: () -> Void
     
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     
     func makeUIView(context: Context) -> PKCanvasView {
-        let canvas = PKCanvasView()
+        let canvas = TaskCanvasView()
         canvas.drawingPolicy = .anyInput
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.delegate = context.coordinator
+        sessionController?.register(canvas, for: taskID)
         
         // Apple Pencil ダブルタップ
         let pencilInteraction = UIPencilInteraction()
@@ -538,9 +625,15 @@ struct CanvasView: UIViewRepresentable {
     }
     
     func updateUIView(_ canvas: PKCanvasView, context: Context) {
+        context.coordinator.parent = self
+
         if context.coordinator.lastData != data {
             if let d = try? PKDrawing(data: data) {
+                context.coordinator.isApplyingExternalDrawing = true
                 canvas.drawing = d
+                canvas.undoManager?.removeAllActions()
+                context.coordinator.isApplyingExternalDrawing = false
+                sessionController?.drawingDidChange(for: taskID)
             }
             context.coordinator.lastData = data
         }
@@ -554,18 +647,33 @@ struct CanvasView: UIViewRepresentable {
         
         canvas.isUserInteractionEnabled = !isCompleted
     }
+
+    static func dismantleUIView(_ canvas: PKCanvasView, coordinator: Coordinator) {
+        coordinator.parent.sessionController?.unregister(canvas, for: coordinator.parent.taskID)
+    }
     
     class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
         var parent: CanvasView
         var lastData = Data()
+        var isApplyingExternalDrawing = false
         
         init(_ parent: CanvasView) { self.parent = parent }
         
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !isApplyingExternalDrawing else { return }
             let newData = canvasView.drawing.dataRepresentation()
             parent.data = newData
             lastData = newData
             parent.onUpdate(newData)
+            parent.sessionController?.drawingDidChange(for: parent.taskID)
+        }
+
+        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            parent.sessionController?.activate(canvasView, for: parent.taskID)
+        }
+
+        func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            parent.sessionController?.drawingDidChange(for: parent.taskID)
         }
         
         // Apple Pencil ダブルタップ
@@ -661,6 +769,7 @@ struct ContentView: View {
 
 struct TodayView: View {
     @ObservedObject var store: TaskManager
+    @StateObject private var canvasController = CanvasSessionController()
     @State private var search = ""
     
     var body: some View {
@@ -670,16 +779,49 @@ struct TodayView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     ForEach(Period.allCases, id: \.self) { period in
-                        PeriodSection(store: store, period: period, search: search)
+                        PeriodSection(
+                            store: store,
+                            canvasController: canvasController,
+                            period: period,
+                            search: search
+                        )
                             .id("\(period.rawValue)-\(search)")
                     }
-                    CompletedSection(store: store, search: search)
+                    CompletedSection(
+                        store: store,
+                        canvasController: canvasController,
+                        search: search
+                    )
                 }
                 .padding(.vertical)
                 .padding(.bottom, 100)
             }
             
             HStack(spacing: 12) {
+                Button { canvasController.undo() } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.title3.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 46, height: 46)
+                        .background(canvasController.canUndo ? Color.blue : Color.gray)
+                        .clipShape(Circle())
+                        .shadow(radius: 3)
+                }
+                .disabled(!canvasController.canUndo)
+                .accessibilityLabel("手書きを取り消す")
+
+                Button { canvasController.redo() } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.title3.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 46, height: 46)
+                        .background(canvasController.canRedo ? Color.blue : Color.gray)
+                        .clipShape(Circle())
+                        .shadow(radius: 3)
+                }
+                .disabled(!canvasController.canRedo)
+                .accessibilityLabel("手書きをやり直す")
+
                 Button { store.toggleTool() } label: {
                     Image(systemName: store.currentTool == .eraser ? "pencil.tip" : "eraser.fill")
                         .font(.title2)
@@ -699,6 +841,7 @@ struct TodayView: View {
 
 struct PeriodSection: View {
     @ObservedObject var store: TaskManager
+    @ObservedObject var canvasController: CanvasSessionController
     let period: Period
     let search: String
     
@@ -752,7 +895,7 @@ struct PeriodSection: View {
 
             if !isCollapsed {
                 ForEach(tasks) { task in
-                    TaskRowView(task: task, store: store)
+                    TaskRowView(task: task, store: store, canvasController: canvasController)
                 }
             }
         }
@@ -761,6 +904,7 @@ struct PeriodSection: View {
 
 struct CompletedSection: View {
     @ObservedObject var store: TaskManager
+    @ObservedObject var canvasController: CanvasSessionController
     let search: String
 
     var tasks: [TaskItem] {
@@ -795,7 +939,7 @@ struct CompletedSection: View {
                         .padding()
                 } else {
                     ForEach(tasks) { task in
-                        TaskRowView(task: task, store: store)
+                        TaskRowView(task: task, store: store, canvasController: canvasController)
                     }
                 }
             }
@@ -805,6 +949,7 @@ struct CompletedSection: View {
 
 struct HistoryView: View {
     @ObservedObject var store: TaskManager
+    @StateObject private var canvasController = CanvasSessionController()
     let date: Date
 
     var body: some View {
@@ -828,7 +973,12 @@ struct HistoryView: View {
                                 .padding(.horizontal)
 
                                 ForEach(periodTasks) { task in
-                                    TaskRowView(task: task, store: store, isReadOnly: true)
+                                    TaskRowView(
+                                        task: task,
+                                        store: store,
+                                        canvasController: canvasController,
+                                        isReadOnly: true
+                                    )
                                 }
                             }
                         }
@@ -975,6 +1125,7 @@ struct SettingsView: View {
 struct TaskRowView: View {
     let task: TaskItem
     @ObservedObject var store: TaskManager
+    @ObservedObject var canvasController: CanvasSessionController
     let isReadOnly: Bool
     @State private var showTimePicker = false
     @State private var tempStart = Date()
@@ -982,9 +1133,15 @@ struct TaskRowView: View {
     @State private var localDrawingData: Data
     @State private var pulseScale: CGFloat = 1.0
     
-    init(task: TaskItem, store: TaskManager, isReadOnly: Bool = false) {
+    init(
+        task: TaskItem,
+        store: TaskManager,
+        canvasController: CanvasSessionController,
+        isReadOnly: Bool = false
+    ) {
         self.task = task
         self.store = store
+        self.canvasController = canvasController
         self.isReadOnly = isReadOnly
         self._localDrawingData = State(initialValue: task.drawingData)
     }
@@ -1063,9 +1220,11 @@ struct TaskRowView: View {
                         .fill(Color(UIColor.secondarySystemBackground))
                     
                     CanvasView(
+                        taskID: task.id,
                         data: $localDrawingData,
                         tool: store.currentTool,
                         isCompleted: task.isCompleted || isReadOnly,
+                        sessionController: isReadOnly ? nil : canvasController,
                         onUpdate: { newData in
                             guard !isReadOnly else { return }
                             localDrawingData = newData
@@ -1116,6 +1275,13 @@ struct TaskRowView: View {
         .padding()
         .background(Color(UIColor.systemBackground))
         .cornerRadius(16)
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(
+                    canvasController.activeTaskID == task.id && !isReadOnly ? Color.blue : Color.clear,
+                    lineWidth: 2
+                )
+        }
         .padding(.horizontal)
         .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
         .sheet(isPresented: $showTimePicker) {
