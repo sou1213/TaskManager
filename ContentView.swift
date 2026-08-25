@@ -3,6 +3,7 @@ import PencilKit
 import Vision
 import StoreKit
 import UniformTypeIdentifiers
+import CoreTransferable
 
 struct AppAlertMessage: Identifiable {
     let id = UUID()
@@ -148,6 +149,18 @@ struct CustomTaskTab: Identifiable, Codable, Hashable {
             options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
             locale: .current
         )
+    }
+}
+
+private extension UTType {
+    static let taskManagerTask = UTType(exportedAs: "com.sou1213.taskmanager.task")
+}
+
+struct TaskDragPayload: Codable, Transferable {
+    let taskID: UUID
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .taskManagerTask)
     }
 }
 
@@ -1142,6 +1155,11 @@ private enum TabEditorMode: Identifiable {
     }
 }
 
+private enum SidebarDropTarget: Hashable {
+    case today
+    case customTab(UUID)
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject var store = TaskManager()
@@ -1149,6 +1167,7 @@ struct ContentView: View {
     @State private var selectedDestination: SidebarDestination = .today
     @State private var tabEditorMode: TabEditorMode?
     @State private var pendingTabDeletion: CustomTaskTab?
+    @State private var targetedDropTarget: SidebarDropTarget?
     
     private var activeErrorAlert: Binding<AppAlertMessage?> {
         Binding(
@@ -1171,6 +1190,18 @@ struct ContentView: View {
                     Button { selectedDestination = .today } label: {
                         Label("今日", systemImage: "calendar")
                     }
+                    .dropDestination(for: TaskDragPayload.self) { payloads, _ in
+                        handleTaskDrop(payloads, to: nil)
+                    } isTargeted: { isTargeted in
+                        if isTargeted {
+                            targetedDropTarget = .today
+                        } else if targetedDropTarget == .today {
+                            targetedDropTarget = nil
+                        }
+                    }
+                    .listRowBackground(
+                        targetedDropTarget == .today ? Color.blue.opacity(0.18) : Color.clear
+                    )
                 }
                 Section {
                     ForEach(store.customTabs) { tab in
@@ -1197,6 +1228,21 @@ struct ContentView: View {
                                 Label("タブを削除", systemImage: "trash")
                             }
                         }
+                        .dropDestination(for: TaskDragPayload.self) { payloads, _ in
+                            handleTaskDrop(payloads, to: tab.id)
+                        } isTargeted: { isTargeted in
+                            let target = SidebarDropTarget.customTab(tab.id)
+                            if isTargeted {
+                                targetedDropTarget = target
+                            } else if targetedDropTarget == target {
+                                targetedDropTarget = nil
+                            }
+                        }
+                        .listRowBackground(
+                            targetedDropTarget == .customTab(tab.id)
+                                ? Color.blue.opacity(0.18)
+                                : Color.clear
+                        )
                     }
                 } header: {
                     HStack {
@@ -1296,6 +1342,19 @@ struct ContentView: View {
                !tabs.contains(where: { $0.id == id }) {
                 selectedDestination = .today
             }
+        }
+    }
+
+    private func handleTaskDrop(_ payloads: [TaskDragPayload], to tabID: UUID?) -> Bool {
+        guard let payload = payloads.first else { return false }
+        do {
+            try store.assignTask(id: payload.taskID, to: tabID)
+            targetedDropTarget = nil
+            return true
+        } catch {
+            targetedDropTarget = nil
+            store.reportTabError(error)
+            return false
         }
     }
 }
@@ -1527,7 +1586,12 @@ struct PeriodSection: View {
 
             if !isCollapsed {
                 ForEach(tasks) { task in
-                    TaskRowView(task: task, store: store, canvasController: canvasController)
+                    TaskRowView(
+                        task: task,
+                        store: store,
+                        canvasController: canvasController,
+                        showsTabBadge: scope == .allToday
+                    )
                 }
             }
         }
@@ -1572,7 +1636,12 @@ struct CompletedSection: View {
                         .padding()
                 } else {
                     ForEach(tasks) { task in
-                        TaskRowView(task: task, store: store, canvasController: canvasController)
+                        TaskRowView(
+                            task: task,
+                            store: store,
+                            canvasController: canvasController,
+                            showsTabBadge: scope == .allToday
+                        )
                     }
                 }
             }
@@ -1629,7 +1698,7 @@ private enum SettingsAlert: Identifiable {
     case deleteHistory
     case confirmRestore
     case exportSucceeded
-    case restoreSucceeded(Int)
+    case restoreSucceeded(taskCount: Int, tabCount: Int)
 
     var id: String {
         switch self {
@@ -1637,7 +1706,8 @@ private enum SettingsAlert: Identifiable {
         case .deleteHistory: return "deleteHistory"
         case .confirmRestore: return "confirmRestore"
         case .exportSucceeded: return "exportSucceeded"
-        case .restoreSucceeded(let count): return "restoreSucceeded-\(count)"
+        case .restoreSucceeded(let taskCount, let tabCount):
+            return "restoreSucceeded-\(taskCount)-\(tabCount)"
         }
     }
 }
@@ -1849,13 +1919,16 @@ struct SettingsView: View {
             case .confirmRestore:
                 return Alert(
                     title: Text("バックアップを復元しますか？"),
-                    message: Text("バックアップ内の\(pendingRestore?.tasks.count ?? 0)件で、現在の予定をすべて置き換えます。"),
+                    message: Text("バックアップ内の\(pendingRestore?.tasks.count ?? 0)件の予定と\(pendingRestore?.tabs.count ?? 0)個のタブで、現在のデータをすべて置き換えます。"),
                     primaryButton: .destructive(Text("全置換")) {
                         guard let backup = pendingRestore else { return }
                         do {
                             try store.restoreTasks(from: backup)
                             pendingRestore = nil
-                            activeAlert = .restoreSucceeded(backup.tasks.count)
+                            activeAlert = .restoreSucceeded(
+                                taskCount: backup.tasks.count,
+                                tabCount: backup.tabs.count
+                            )
                         } catch {
                             pendingRestore = nil
                             store.reportBackupError(error)
@@ -1871,10 +1944,10 @@ struct SettingsView: View {
                     message: Text("選択した保存先にJSONファイルを保存しました。"),
                     dismissButton: .default(Text("OK"))
                 )
-            case .restoreSucceeded(let count):
+            case .restoreSucceeded(let taskCount, let tabCount):
                 return Alert(
                     title: Text("バックアップを復元しました"),
-                    message: Text("\(count)件の予定でデータを置き換えました。"),
+                    message: Text("\(taskCount)件の予定と\(tabCount)個のタブでデータを置き換えました。"),
                     dismissButton: .default(Text("OK"))
                 )
             }
@@ -1886,11 +1959,36 @@ struct SettingsView: View {
         return nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError
     }
 }
+private struct TaskDragSourceModifier: ViewModifier {
+    let task: TaskItem
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.draggable(TaskDragPayload(taskID: task.id)) {
+                Label(
+                    task.recognizedText.isEmpty ? "手書き予定" : task.recognizedText,
+                    systemImage: "rectangle.and.hand.point.up.left"
+                )
+                .font(.headline)
+                .lineLimit(1)
+                .padding(12)
+                .background(.regularMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        } else {
+            content
+        }
+    }
+}
+
 struct TaskRowView: View {
     let task: TaskItem
     @ObservedObject var store: TaskManager
     @ObservedObject var canvasController: CanvasSessionController
     let isReadOnly: Bool
+    let showsTabBadge: Bool
     @State private var showTimePicker = false
     @State private var tempStart = Date()
     @State private var tempEnd = Date()
@@ -1901,12 +1999,14 @@ struct TaskRowView: View {
         task: TaskItem,
         store: TaskManager,
         canvasController: CanvasSessionController,
-        isReadOnly: Bool = false
+        isReadOnly: Bool = false,
+        showsTabBadge: Bool = true
     ) {
         self.task = task
         self.store = store
         self.canvasController = canvasController
         self.isReadOnly = isReadOnly
+        self.showsTabBadge = showsTabBadge
         self._localDrawingData = State(initialValue: task.drawingData)
     }
     
@@ -1971,6 +2071,16 @@ struct TaskRowView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.blue.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+                        if showsTabBadge, let tab = store.tab(for: task.customTabID) {
+                            Label(tab.name, systemImage: "folder.fill")
+                                .font(.caption2.bold())
+                                .foregroundColor(.indigo)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.12))
                                 .clipShape(Capsule())
                         }
                     }
@@ -2048,6 +2158,40 @@ struct TaskRowView: View {
         }
         .padding(.horizontal)
         .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+        .modifier(TaskDragSourceModifier(task: task, isEnabled: !isReadOnly))
+        .contextMenu {
+            if !isReadOnly {
+                if store.customTabs.isEmpty {
+                    Button("作成したタブはありません") { }
+                        .disabled(true)
+                } else {
+                    Menu {
+                        ForEach(store.customTabs) { tab in
+                            Button {
+                                assign(to: tab.id)
+                            } label: {
+                                Label(
+                                    tab.name,
+                                    systemImage: task.customTabID == tab.id
+                                        ? "checkmark.circle.fill"
+                                        : "folder"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("タブへ追加", systemImage: "folder.badge.plus")
+                    }
+                }
+
+                if task.customTabID != nil {
+                    Button {
+                        assign(to: nil)
+                    } label: {
+                        Label("タブから外す", systemImage: "folder.badge.minus")
+                    }
+                }
+            }
+        }
         .onChange(of: task.drawingData) { newDrawingData in
             if localDrawingData != newDrawingData {
                 localDrawingData = newDrawingData
@@ -2088,6 +2232,14 @@ struct TaskRowView: View {
                 .padding()
                 Spacer()
             }
+        }
+    }
+
+    private func assign(to tabID: UUID?) {
+        do {
+            try store.assignTask(id: task.id, to: tabID)
+        } catch {
+            store.reportTabError(error)
         }
     }
 }
