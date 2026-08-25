@@ -121,6 +121,7 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var recognizedText: String = ""
     var carryoverGroupID: UUID? = nil
     var carriedFromDate: Date? = nil
+    var customTabID: UUID? = nil
 
     var seriesID: UUID {
         carryoverGroupID ?? id
@@ -131,22 +132,142 @@ struct TaskItem: Identifiable, Codable, Hashable {
     }
 }
 
-struct PlannerBackup: Codable {
+struct CustomTaskTab: Identifiable, Codable, Hashable {
+    static let maximumNameLength = 30
+
+    var id = UUID()
+    var name: String
+    var createdAt = Date()
+
+    static func normalizedName(_ value: String) -> String {
+        value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    static func comparisonKey(for value: String) -> String {
+        normalizedName(value).folding(
+            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+            locale: .current
+        )
+    }
+}
+
+struct PlannerState: Codable {
     static let supportedVersion = 1
 
     let version: Int
-    let createdAt: Date
-    let tasks: [TaskItem]
+    var tabs: [CustomTaskTab]
+    var tasks: [TaskItem]
 
-    init(version: Int = supportedVersion, createdAt: Date = Date(), tasks: [TaskItem]) {
+    init(version: Int = supportedVersion, tabs: [CustomTaskTab], tasks: [TaskItem]) {
         self.version = version
-        self.createdAt = createdAt
+        self.tabs = tabs
         self.tasks = tasks
     }
 
     func validate() throws {
         guard version == Self.supportedVersion else {
+            throw PlannerStateError.unsupportedVersion(version)
+        }
+
+        var tabIDs = Set<UUID>()
+        var tabNames = Set<String>()
+        for tab in tabs {
+            let normalizedName = CustomTaskTab.normalizedName(tab.name)
+            guard !normalizedName.isEmpty,
+                  normalizedName.count <= CustomTaskTab.maximumNameLength,
+                  normalizedName == tab.name else {
+                throw PlannerStateError.invalidTabName
+            }
+            guard tabIDs.insert(tab.id).inserted else {
+                throw PlannerStateError.duplicateTabID
+            }
+            guard tabNames.insert(CustomTaskTab.comparisonKey(for: tab.name)).inserted else {
+                throw PlannerStateError.duplicateTabName
+            }
+        }
+
+        var taskIDs = Set<UUID>()
+        for task in tasks {
+            guard taskIDs.insert(task.id).inserted else {
+                throw PlannerStateError.duplicateTaskID
+            }
+            if let customTabID = task.customTabID, !tabIDs.contains(customTabID) {
+                throw PlannerStateError.unknownTabReference
+            }
+        }
+    }
+}
+
+enum PlannerStateError: LocalizedError {
+    case unsupportedVersion(Int)
+    case invalidTabName
+    case duplicateTabID
+    case duplicateTabName
+    case duplicateTaskID
+    case unknownTabReference
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedVersion(let version):
+            return "保存データのバージョン \(version) には対応していません。"
+        case .invalidTabName:
+            return "保存されたタブ名が正しくありません。"
+        case .duplicateTabID:
+            return "同じIDのタブが重複しています。"
+        case .duplicateTabName:
+            return "同じ名前のタブが重複しています。"
+        case .duplicateTaskID:
+            return "同じIDの予定が重複しています。"
+        case .unknownTabReference:
+            return "存在しないタブを参照している予定があります。"
+        }
+    }
+}
+
+struct PlannerBackup: Codable {
+    static let currentVersion = 2
+
+    let version: Int
+    let createdAt: Date
+    let tabs: [CustomTaskTab]
+    let tasks: [TaskItem]
+
+    init(
+        version: Int = currentVersion,
+        createdAt: Date = Date(),
+        tabs: [CustomTaskTab],
+        tasks: [TaskItem]
+    ) {
+        self.version = version
+        self.createdAt = createdAt
+        self.tabs = tabs
+        self.tasks = tasks
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case createdAt
+        case tabs
+        case tasks
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        tabs = try container.decodeIfPresent([CustomTaskTab].self, forKey: .tabs) ?? []
+        tasks = try container.decode([TaskItem].self, forKey: .tasks)
+    }
+
+    func validate() throws {
+        guard version == 1 || version == Self.currentVersion else {
             throw PlannerBackupError.unsupportedVersion(version)
+        }
+
+        do {
+            try PlannerState(tabs: tabs, tasks: tasks).validate()
+        } catch {
+            throw PlannerBackupError.invalidTabs(error.localizedDescription)
         }
 
         var taskIDs = Set<UUID>()
@@ -187,6 +308,7 @@ struct PlannerBackup: Codable {
 enum PlannerBackupError: LocalizedError {
     case invalidFormat
     case unsupportedVersion(Int)
+    case invalidTabs(String)
     case invalidTask(index: Int, reason: String)
 
     var errorDescription: String? {
@@ -195,6 +317,8 @@ enum PlannerBackupError: LocalizedError {
             return "手書き一日計画のバックアップ形式ではありません。"
         case .unsupportedVersion(let version):
             return "バックアップのバージョン \(version) には対応していません。"
+        case .invalidTabs(let reason):
+            return "タブ情報が不正です。\(reason)"
         case .invalidTask(let index, let reason):
             return "\(index)件目の予定が不正です。\(reason)"
         }
@@ -277,16 +401,18 @@ enum DrawingTool {
 
 class TaskManager: ObservableObject {
     @Published var tasks: [TaskItem] = []
+    @Published var customTabs: [CustomTaskTab] = []
     @Published var collapsedPeriods: Set<Period> = []
     @Published var currentTool: DrawingTool = .pen
     @Published var activeAlert: AppAlertMessage?
     @Published var isCompletedCollapsed = true
     
     private var ocrTimers: [UUID: Timer] = [:]
-    private let fileName = "tasks_v15.json"
+    private let stateFileName = "planner_state_v1.json"
+    private let legacyTaskFileName = "tasks_v15.json"
     
     init() {
-        loadTasks()
+        loadState()
         performDailyRollover()
     }
     
@@ -326,7 +452,7 @@ class TaskManager: ObservableObject {
                 DispatchQueue.main.async {
                     if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
                         self.tasks[index].recognizedText = ""
-                        self.saveTasks()
+                        self.saveState()
                     }
                 }
                 return
@@ -379,7 +505,7 @@ class TaskManager: ObservableObject {
                 DispatchQueue.main.async {
                     if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
                         self.tasks[index].recognizedText = resultText
-                        self.saveTasks()
+                        self.saveState()
                     }
                 }
             }
@@ -424,26 +550,26 @@ class TaskManager: ObservableObject {
         let end = calendar.date(byAdding: .hour, value: 1, to: start) ?? referenceDate
         let task = TaskItem(startDate: start, endDate: end)
         withAnimation { tasks.append(task) }
-        saveTasks()
+        saveState()
     }
     
     func delete(_ task: TaskItem) {
         ocrTimers[task.id]?.invalidate()
         withAnimation { tasks.removeAll { $0.id == task.id } }
-        saveTasks()
+        saveState()
     }
     
     func toggleCompletion(_ task: TaskItem) {
         if let i = tasks.firstIndex(where: { $0.id == task.id }) {
             withAnimation { tasks[i].isCompleted.toggle() }
-            saveTasks()
+            saveState()
         }
     }
     
     func toggleImportance(_ task: TaskItem) {
         if let i = tasks.firstIndex(where: { $0.id == task.id }) {
             withAnimation { tasks[i].isImportant.toggle() }
-            saveTasks()
+            saveState()
         }
     }
     
@@ -461,22 +587,22 @@ class TaskManager: ObservableObject {
                 Calendar.current.startOfDay(for: task.startDate) < today
             }
         }
-        saveTasks()
+        saveState()
     }
 
     func makeBackup() -> PlannerBackup {
-        PlannerBackup(tasks: tasks)
+        PlannerBackup(tabs: customTabs, tasks: tasks)
     }
 
     func restoreTasks(from backup: PlannerBackup) throws {
         try backup.validate()
-
-        let data = try JSONEncoder().encode(backup.tasks)
-        try data.write(to: docDir.appendingPathComponent(fileName), options: .atomic)
+        let restoredState = PlannerState(tabs: backup.tabs, tasks: backup.tasks)
+        try writeState(restoredState)
 
         ocrTimers.values.forEach { $0.invalidate() }
         ocrTimers.removeAll()
         withAnimation {
+            customTabs = backup.tabs
             tasks = backup.tasks
         }
         performDailyRollover()
@@ -501,7 +627,7 @@ class TaskManager: ObservableObject {
         if let i = tasks.firstIndex(where: { $0.id == id }) {
             tasks[i].startDate = start
             tasks[i].endDate = end
-            saveTasks()
+            saveState()
         }
     }
     
@@ -514,7 +640,7 @@ class TaskManager: ObservableObject {
             self?.convertHandwrittenToDigitalText(from: data, for: id)
         }
         
-        saveTasks()
+        saveState()
     }
     
     func tasksFor(
@@ -595,7 +721,8 @@ class TaskManager: ObservableObject {
                 height: latest.height,
                 recognizedText: latest.recognizedText,
                 carryoverGroupID: seriesID,
-                carriedFromDate: latestDay
+                carriedFromDate: latestDay,
+                customTabID: latest.customTabID
             ))
         }
 
@@ -603,17 +730,16 @@ class TaskManager: ObservableObject {
         withAnimation {
             tasks.append(contentsOf: carriedTasks)
         }
-        saveTasks()
+        saveState()
     }
     
     private var docDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
     
-    func saveTasks() {
+    func saveState() {
         do {
-            let data = try JSONEncoder().encode(tasks)
-            try data.write(to: docDir.appendingPathComponent(fileName), options: .atomic)
+            try writeState(PlannerState(tabs: customTabs, tasks: tasks))
         } catch {
             presentError(
                 title: "タスクを保存できませんでした",
@@ -623,13 +749,27 @@ class TaskManager: ObservableObject {
         }
     }
     
-    func loadTasks() {
-        let url = docDir.appendingPathComponent(fileName)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-
+    func loadState() {
+        let stateURL = docDir.appendingPathComponent(stateFileName)
         do {
-            let data = try Data(contentsOf: url)
-            tasks = try JSONDecoder().decode([TaskItem].self, from: data)
+            if FileManager.default.fileExists(atPath: stateURL.path) {
+                let data = try Data(contentsOf: stateURL)
+                let state = try JSONDecoder().decode(PlannerState.self, from: data)
+                try state.validate()
+                customTabs = state.tabs
+                tasks = state.tasks
+                return
+            }
+
+            let legacyURL = docDir.appendingPathComponent(legacyTaskFileName)
+            guard FileManager.default.fileExists(atPath: legacyURL.path) else { return }
+
+            let legacyData = try Data(contentsOf: legacyURL)
+            let legacyTasks = try JSONDecoder().decode([TaskItem].self, from: legacyData)
+            let migratedState = PlannerState(tabs: [], tasks: legacyTasks)
+            try migratedState.validate()
+            try writeState(migratedState)
+            tasks = legacyTasks
         } catch {
             presentError(
                 title: "保存したタスクを読み込めませんでした",
@@ -637,6 +777,15 @@ class TaskManager: ObservableObject {
                 underlyingError: error
             )
         }
+    }
+
+    private func writeState(_ state: PlannerState) throws {
+        try state.validate()
+        let data = try JSONEncoder().encode(state)
+        try data.write(
+            to: docDir.appendingPathComponent(stateFileName),
+            options: .atomic
+        )
     }
 
     private func presentError(title: String, message: String, underlyingError: Error? = nil) {
