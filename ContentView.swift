@@ -395,6 +395,48 @@ enum DrawingTool {
     case eraser
 }
 
+enum TaskListScope: Hashable {
+    case allToday
+    case customTab(UUID)
+
+    var customTabID: UUID? {
+        if case .customTab(let id) = self { return id }
+        return nil
+    }
+
+    func contains(_ task: TaskItem) -> Bool {
+        switch self {
+        case .allToday:
+            return true
+        case .customTab(let id):
+            return task.customTabID == id
+        }
+    }
+}
+
+enum CustomTaskTabError: LocalizedError {
+    case emptyName
+    case nameTooLong
+    case duplicateName
+    case tabNotFound
+    case taskNotFound
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyName:
+            return "タブ名を入力してください。"
+        case .nameTooLong:
+            return "タブ名は\(CustomTaskTab.maximumNameLength)文字以内で入力してください。"
+        case .duplicateName:
+            return "同じ名前のタブがすでにあります。"
+        case .tabNotFound:
+            return "選択したタブが見つかりません。"
+        case .taskNotFound:
+            return "選択した予定が見つかりません。"
+        }
+    }
+}
+
 // ==========================================
 // TaskManager
 // ==========================================
@@ -430,6 +472,72 @@ class TaskManager: ObservableObject {
         withAnimation {
             currentTool = (currentTool == .pen) ? .eraser : .pen
         }
+    }
+
+    @discardableResult
+    func createTab(named rawName: String) throws -> CustomTaskTab {
+        let name = try validatedTabName(rawName)
+        let tab = CustomTaskTab(name: name)
+        withAnimation {
+            customTabs.append(tab)
+        }
+        saveState()
+        return tab
+    }
+
+    func renameTab(id: UUID, to rawName: String) throws {
+        guard let index = customTabs.firstIndex(where: { $0.id == id }) else {
+            throw CustomTaskTabError.tabNotFound
+        }
+        let name = try validatedTabName(rawName, excluding: id)
+        withAnimation {
+            customTabs[index].name = name
+        }
+        saveState()
+    }
+
+    func deleteTab(id: UUID) {
+        guard customTabs.contains(where: { $0.id == id }) else { return }
+        withAnimation {
+            customTabs.removeAll { $0.id == id }
+            for index in tasks.indices where tasks[index].customTabID == id {
+                tasks[index].customTabID = nil
+            }
+        }
+        saveState()
+    }
+
+    func assignTask(id taskID: UUID, to tabID: UUID?) throws {
+        guard let taskIndex = tasks.firstIndex(where: { $0.id == taskID }) else {
+            throw CustomTaskTabError.taskNotFound
+        }
+        if let tabID, !customTabs.contains(where: { $0.id == tabID }) {
+            throw CustomTaskTabError.tabNotFound
+        }
+        guard tasks[taskIndex].customTabID != tabID else { return }
+        withAnimation {
+            tasks[taskIndex].customTabID = tabID
+        }
+        saveState()
+    }
+
+    func tab(for id: UUID?) -> CustomTaskTab? {
+        guard let id else { return nil }
+        return customTabs.first { $0.id == id }
+    }
+
+    func todayTaskCount(in tabID: UUID) -> Int {
+        tasks.filter {
+            Calendar.current.isDateInToday($0.startDate) && $0.customTabID == tabID
+        }.count
+    }
+
+    func reportTabError(_ error: Error) {
+        presentError(
+            title: "タブを更新できませんでした",
+            message: "入力内容を確認して、もう一度お試しください。",
+            underlyingError: error
+        )
     }
     
     // OCR処理（ダークモード対応）
@@ -532,7 +640,17 @@ class TaskManager: ObservableObject {
         }
     }
     
-    func addTask(in period: Period, referenceDate: Date = Date()) {
+    func addTask(
+        in period: Period,
+        scope: TaskListScope = .allToday,
+        referenceDate: Date = Date()
+    ) {
+        if let tabID = scope.customTabID,
+           !customTabs.contains(where: { $0.id == tabID }) {
+            reportTabError(CustomTaskTabError.tabNotFound)
+            return
+        }
+
         let calendar = Calendar.current
         let start: Date
 
@@ -548,7 +666,11 @@ class TaskManager: ObservableObject {
         }
 
         let end = calendar.date(byAdding: .hour, value: 1, to: start) ?? referenceDate
-        let task = TaskItem(startDate: start, endDate: end)
+        let task = TaskItem(
+            startDate: start,
+            endDate: end,
+            customTabID: scope.customTabID
+        )
         withAnimation { tasks.append(task) }
         saveState()
     }
@@ -648,13 +770,15 @@ class TaskManager: ObservableObject {
         period: Period,
         search: String = "",
         completionState: Bool? = nil,
-        prioritizeImportant: Bool = false
+        prioritizeImportant: Bool = false,
+        scope: TaskListScope = .allToday
     ) -> [TaskItem] {
         tasks.filter { t in
             Calendar.current.isDate(t.startDate, inSameDayAs: date) &&
             getPeriod(t.startDate) == period &&
             (completionState == nil || t.isCompleted == completionState) &&
-            (search.isEmpty || t.recognizedText.localizedCaseInsensitiveContains(search))
+            (search.isEmpty || t.recognizedText.localizedCaseInsensitiveContains(search)) &&
+            scope.contains(t)
         }.sorted { first, second in
             if prioritizeImportant && first.isImportant != second.isImportant {
                 return first.isImportant && !second.isImportant
@@ -663,12 +787,33 @@ class TaskManager: ObservableObject {
         }
     }
 
-    func completedTasksFor(date: Date, search: String = "") -> [TaskItem] {
+    func completedTasksFor(
+        date: Date,
+        search: String = "",
+        scope: TaskListScope = .allToday
+    ) -> [TaskItem] {
         tasks.filter { task in
             Calendar.current.isDate(task.startDate, inSameDayAs: date) &&
             task.isCompleted &&
-            (search.isEmpty || task.recognizedText.localizedCaseInsensitiveContains(search))
+            (search.isEmpty || task.recognizedText.localizedCaseInsensitiveContains(search)) &&
+            scope.contains(task)
         }.sorted { $0.startDate < $1.startDate }
+    }
+
+    private func validatedTabName(_ rawName: String, excluding excludedID: UUID? = nil) throws -> String {
+        let name = CustomTaskTab.normalizedName(rawName)
+        guard !name.isEmpty else { throw CustomTaskTabError.emptyName }
+        guard name.count <= CustomTaskTab.maximumNameLength else {
+            throw CustomTaskTabError.nameTooLong
+        }
+
+        let nameKey = CustomTaskTab.comparisonKey(for: name)
+        guard !customTabs.contains(where: {
+            $0.id != excludedID && CustomTaskTab.comparisonKey(for: $0.name) == nameKey
+        }) else {
+            throw CustomTaskTabError.duplicateName
+        }
+        return name
     }
     
     var pastDates: [Date] {
@@ -978,8 +1123,23 @@ struct CanvasView: UIViewRepresentable {
 
 enum SidebarDestination: Hashable {
     case today
+    case customTab(UUID)
     case history(Date)
     case settings
+}
+
+private enum TabEditorMode: Identifiable {
+    case create
+    case rename(CustomTaskTab)
+
+    var id: String {
+        switch self {
+        case .create:
+            return "create"
+        case .rename(let tab):
+            return "rename-\(tab.id.uuidString)"
+        }
+    }
 }
 
 struct ContentView: View {
@@ -987,6 +1147,8 @@ struct ContentView: View {
     @StateObject var store = TaskManager()
     @StateObject var storeManager = StoreManager()
     @State private var selectedDestination: SidebarDestination = .today
+    @State private var tabEditorMode: TabEditorMode?
+    @State private var pendingTabDeletion: CustomTaskTab?
     
     private var activeErrorAlert: Binding<AppAlertMessage?> {
         Binding(
@@ -1008,6 +1170,45 @@ struct ContentView: View {
                 Section("メイン") {
                     Button { selectedDestination = .today } label: {
                         Label("今日", systemImage: "calendar")
+                    }
+                }
+                Section {
+                    ForEach(store.customTabs) { tab in
+                        Button {
+                            selectedDestination = .customTab(tab.id)
+                        } label: {
+                            HStack {
+                                Label(tab.name, systemImage: "folder")
+                                Spacer()
+                                Text("\(store.todayTaskCount(in: tab.id))")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                tabEditorMode = .rename(tab)
+                            } label: {
+                                Label("名前を変更", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                pendingTabDeletion = tab
+                            } label: {
+                                Label("タブを削除", systemImage: "trash")
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("タブ")
+                        Spacer()
+                        Button {
+                            tabEditorMode = .create
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("タブを追加")
                     }
                 }
                 if !store.pastDates.isEmpty {
@@ -1035,6 +1236,16 @@ struct ContentView: View {
             switch selectedDestination {
             case .today:
                 TodayView(store: store)
+            case .customTab(let id):
+                if let tab = store.tab(for: id) {
+                    TodayView(
+                        store: store,
+                        scope: .customTab(tab.id),
+                        title: tab.name
+                    )
+                } else {
+                    ContentUnavailableView("タブが見つかりません", systemImage: "folder.badge.questionmark")
+                }
             case .history(let date):
                 HistoryView(store: store, date: date)
             case .settings:
@@ -1048,18 +1259,146 @@ struct ContentView: View {
                 dismissButton: .default(Text("OK"))
             )
         }
+        .sheet(item: $tabEditorMode) { mode in
+            TabEditorView(store: store, mode: mode) { tab in
+                selectedDestination = .customTab(tab.id)
+            }
+        }
+        .confirmationDialog(
+            "タブを削除しますか？",
+            isPresented: Binding(
+                get: { pendingTabDeletion != nil },
+                set: { if !$0 { pendingTabDeletion = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingTabDeletion
+        ) { tab in
+            Button("\"\(tab.name)\"を削除", role: .destructive) {
+                if selectedDestination == .customTab(tab.id) {
+                    selectedDestination = .today
+                }
+                store.deleteTab(id: tab.id)
+                pendingTabDeletion = nil
+            }
+            Button("キャンセル", role: .cancel) {
+                pendingTabDeletion = nil
+            }
+        } message: { _ in
+            Text("タスク本体は削除せず、すべての所属を解除します。")
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 store.performDailyRollover()
             }
+        }
+        .onChange(of: store.customTabs) { tabs in
+            if case .customTab(let id) = selectedDestination,
+               !tabs.contains(where: { $0.id == id }) {
+                selectedDestination = .today
+            }
+        }
+    }
+}
+
+private struct TabEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: TaskManager
+    let mode: TabEditorMode
+    let onSaved: (CustomTaskTab) -> Void
+    @State private var name: String
+    @State private var errorMessage: String?
+
+    init(
+        store: TaskManager,
+        mode: TabEditorMode,
+        onSaved: @escaping (CustomTaskTab) -> Void
+    ) {
+        self.store = store
+        self.mode = mode
+        self.onSaved = onSaved
+        switch mode {
+        case .create:
+            self._name = State(initialValue: "")
+        case .rename(let tab):
+            self._name = State(initialValue: tab.name)
+        }
+    }
+
+    private var title: String {
+        switch mode {
+        case .create: return "タブを追加"
+        case .rename: return "タブ名を変更"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("タブ名") {
+                    TextField("例：仕事、買い物", text: $name)
+                    Text("\(CustomTaskTab.normalizedName(name).count)/\(CustomTaskTab.maximumNameLength)文字")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundColor(.red)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func save() {
+        do {
+            let savedTab: CustomTaskTab
+            switch mode {
+            case .create:
+                savedTab = try store.createTab(named: name)
+            case .rename(let tab):
+                try store.renameTab(id: tab.id, to: name)
+                guard let renamedTab = store.tab(for: tab.id) else {
+                    throw CustomTaskTabError.tabNotFound
+                }
+                savedTab = renamedTab
+            }
+            onSaved(savedTab)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }
 
 struct TodayView: View {
     @ObservedObject var store: TaskManager
+    let scope: TaskListScope
+    let title: String
     @StateObject private var canvasController = CanvasSessionController()
     @State private var search = ""
+
+    init(
+        store: TaskManager,
+        scope: TaskListScope = .allToday,
+        title: String = "今日"
+    ) {
+        self.store = store
+        self.scope = scope
+        self.title = title
+    }
     
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -1072,14 +1411,16 @@ struct TodayView: View {
                             store: store,
                             canvasController: canvasController,
                             period: period,
-                            search: search
+                            search: search,
+                            scope: scope
                         )
-                            .id("\(period.rawValue)-\(search)")
+                            .id("\(period.rawValue)-\(search)-\(String(describing: scope))")
                     }
                     CompletedSection(
                         store: store,
                         canvasController: canvasController,
-                        search: search
+                        search: search,
+                        scope: scope
                     )
                 }
                 .padding(.vertical)
@@ -1123,7 +1464,7 @@ struct TodayView: View {
             }
             .padding(24)
         }
-        .navigationTitle("今日")
+        .navigationTitle(title)
         .searchable(text: $search, prompt: "検索")
     }
 }
@@ -1133,6 +1474,7 @@ struct PeriodSection: View {
     @ObservedObject var canvasController: CanvasSessionController
     let period: Period
     let search: String
+    let scope: TaskListScope
     
     var tasks: [TaskItem] {
         store.tasksFor(
@@ -1140,7 +1482,8 @@ struct PeriodSection: View {
             period: period,
             search: search,
             completionState: false,
-            prioritizeImportant: true
+            prioritizeImportant: true,
+            scope: scope
         )
     }
     
@@ -1168,7 +1511,7 @@ struct PeriodSection: View {
                 Spacer()
 
                 Button {
-                    store.addTask(in: period)
+                    store.addTask(in: period, scope: scope)
                 } label: {
                     Image(systemName: "plus")
                         .font(.headline.bold())
@@ -1195,9 +1538,10 @@ struct CompletedSection: View {
     @ObservedObject var store: TaskManager
     @ObservedObject var canvasController: CanvasSessionController
     let search: String
+    let scope: TaskListScope
 
     var tasks: [TaskItem] {
-        store.completedTasksFor(date: Date(), search: search)
+        store.completedTasksFor(date: Date(), search: search, scope: scope)
     }
 
     var body: some View {
