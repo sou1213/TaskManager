@@ -1003,10 +1003,6 @@ final class CanvasSessionController: ObservableObject {
         refreshAvailability()
     }
 
-    func releaseInputFocus() {
-        activeCanvas?.resignFirstResponder()
-    }
-
     func drawingDidChange(for taskID: UUID) {
         guard activeTaskID == taskID else { return }
         refreshAvailability()
@@ -1369,7 +1365,6 @@ private struct TabEditorView: View {
     let onSaved: (CustomTaskTab) -> Void
     @State private var name: String
     @State private var errorMessage: String?
-    @FocusState private var isNameFocused: Bool
 
     init(
         store: TaskManager,
@@ -1399,7 +1394,6 @@ private struct TabEditorView: View {
             Form {
                 Section("タブ名") {
                     TextField("例：仕事、買い物", text: $name)
-                        .focused($isNameFocused)
                         .submitLabel(.done)
                         .onSubmit { save() }
                     Text("\(CustomTaskTab.normalizedName(name).count)/\(CustomTaskTab.maximumNameLength)文字")
@@ -1426,22 +1420,8 @@ private struct TabEditorView: View {
             }
         }
         .presentationDetents([.medium])
-        .onAppear {
-            UIApplication.shared.sendAction(
-                #selector(UIResponder.resignFirstResponder),
-                to: nil,
-                from: nil,
-                for: nil
-            )
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isNameFocused = true
-            }
-        }
         .onChange(of: name) { _ in
             errorMessage = nil
-        }
-        .onDisappear {
-            isNameFocused = false
         }
     }
 
@@ -1472,7 +1452,6 @@ struct TodayView: View {
     let title: String
     @StateObject private var canvasController = CanvasSessionController()
     @State private var search = ""
-    @FocusState private var isSearchFocused: Bool
 
     init(
         store: TaskManager,
@@ -1549,15 +1528,6 @@ struct TodayView: View {
         }
         .navigationTitle(title)
         .searchable(text: $search, prompt: "検索")
-        .searchFocused($isSearchFocused)
-        .onChange(of: isSearchFocused) { isFocused in
-            if isFocused {
-                canvasController.releaseInputFocus()
-            }
-        }
-        .onDisappear {
-            canvasController.releaseInputFocus()
-        }
     }
 }
 
