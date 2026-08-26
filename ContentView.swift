@@ -9,6 +9,7 @@ struct AppAlertMessage: Identifiable {
     let id = UUID()
     let title: String
     let message: String
+    var showsSettingsButton = false
 }
 
 // ==========================================
@@ -123,6 +124,7 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var carryoverGroupID: UUID? = nil
     var carriedFromDate: Date? = nil
     var customTabID: UUID? = nil
+    var notificationLeadMinutes: Int? = nil
 
     var seriesID: UUID {
         carryoverGroupID ?? id
@@ -165,7 +167,7 @@ struct TaskDragPayload: Codable, Transferable {
 }
 
 struct PlannerState: Codable {
-    static let supportedVersion = 1
+    static let supportedVersion = 2
 
     let version: Int
     var tabs: [CustomTaskTab]
@@ -178,7 +180,7 @@ struct PlannerState: Codable {
     }
 
     func validate() throws {
-        guard version == Self.supportedVersion else {
+        guard version == 1 || version == Self.supportedVersion else {
             throw PlannerStateError.unsupportedVersion(version)
         }
 
@@ -207,7 +209,15 @@ struct PlannerState: Codable {
             if let customTabID = task.customTabID, !tabIDs.contains(customTabID) {
                 throw PlannerStateError.unknownTabReference
             }
+            if let leadMinutes = task.notificationLeadMinutes,
+               !(0...1440).contains(leadMinutes) {
+                throw PlannerStateError.invalidNotificationLead
+            }
         }
+    }
+
+    var migratedToCurrentVersion: PlannerState {
+        PlannerState(tabs: tabs, tasks: tasks)
     }
 }
 
@@ -218,6 +228,7 @@ enum PlannerStateError: LocalizedError {
     case duplicateTabName
     case duplicateTaskID
     case unknownTabReference
+    case invalidNotificationLead
 
     var errorDescription: String? {
         switch self {
@@ -233,12 +244,14 @@ enum PlannerStateError: LocalizedError {
             return "同じIDの予定が重複しています。"
         case .unknownTabReference:
             return "存在しないタブを参照している予定があります。"
+        case .invalidNotificationLead:
+            return "通知タイミングは開始時刻から24時間以内で設定してください。"
         }
     }
 }
 
 struct PlannerBackup: Codable {
-    static let currentVersion = 2
+    static let currentVersion = 3
 
     let version: Int
     let createdAt: Date
@@ -273,7 +286,7 @@ struct PlannerBackup: Codable {
     }
 
     func validate() throws {
-        guard version == 1 || version == Self.currentVersion else {
+        guard (1...Self.currentVersion).contains(version) else {
             throw PlannerBackupError.unsupportedVersion(version)
         }
 
@@ -463,12 +476,14 @@ class TaskManager: ObservableObject {
     @Published var isCompletedCollapsed = true
     
     private var ocrTimers: [UUID: Timer] = [:]
+    private var notificationSyncTask: Task<Void, Never>?
+    private let notificationManager = TaskNotificationManager.shared
     private let stateFileName = "planner_state_v1.json"
     private let legacyTaskFileName = "tasks_v15.json"
     
     init() {
         loadState()
-        performDailyRollover()
+        refreshForActiveState()
     }
     
     func toggleCollapse(for period: Period) {
@@ -574,6 +589,7 @@ class TaskManager: ObservableObject {
                     if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
                         self.tasks[index].recognizedText = ""
                         self.saveState()
+                        self.reconcileNotifications()
                     }
                 }
                 return
@@ -627,6 +643,7 @@ class TaskManager: ObservableObject {
                     if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
                         self.tasks[index].recognizedText = resultText
                         self.saveState()
+                        self.reconcileNotifications()
                     }
                 }
             }
@@ -692,12 +709,14 @@ class TaskManager: ObservableObject {
         ocrTimers[task.id]?.invalidate()
         withAnimation { tasks.removeAll { $0.id == task.id } }
         saveState()
+        reconcileNotifications()
     }
     
     func toggleCompletion(_ task: TaskItem) {
         if let i = tasks.firstIndex(where: { $0.id == task.id }) {
             withAnimation { tasks[i].isCompleted.toggle() }
             saveState()
+            reconcileNotifications()
         }
     }
     
@@ -723,6 +742,7 @@ class TaskManager: ObservableObject {
             }
         }
         saveState()
+        reconcileNotifications()
     }
 
     func makeBackup() -> PlannerBackup {
@@ -741,6 +761,9 @@ class TaskManager: ObservableObject {
             tasks = backup.tasks
         }
         performDailyRollover()
+        reconcileNotifications(
+            requestAuthorization: tasks.contains { $0.notificationLeadMinutes != nil }
+        )
     }
 
     func reportBackupError(_ error: Error) {
@@ -758,12 +781,36 @@ class TaskManager: ObservableObject {
         }.count
     }
     
-    func updateTime(id: UUID, start: Date, end: Date) {
-        if let i = tasks.firstIndex(where: { $0.id == id }) {
-            tasks[i].startDate = start
-            tasks[i].endDate = end
-            saveState()
+    @discardableResult
+    func updateSchedule(
+        id: UUID,
+        start: Date,
+        end: Date,
+        notificationLeadMinutes: Int?
+    ) -> Bool {
+        guard Calendar.current.isDate(start, inSameDayAs: end), end > start else {
+            presentError(
+                title: "時間を更新できませんでした",
+                message: "終了時刻は同じ日内で開始時刻より後に設定してください。"
+            )
+            return false
         }
+        if let notificationLeadMinutes,
+           !(0...1440).contains(notificationLeadMinutes) {
+            presentError(
+                title: "通知を設定できませんでした",
+                message: "通知タイミングは開始時刻から24時間以内で設定してください。"
+            )
+            return false
+        }
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return false }
+
+        tasks[index].startDate = start
+        tasks[index].endDate = end
+        tasks[index].notificationLeadMinutes = notificationLeadMinutes
+        saveState()
+        reconcileNotifications(requestAuthorization: notificationLeadMinutes != nil)
+        return true
     }
     
     func updateDrawing(id: UUID, data: Data) {
@@ -880,7 +927,8 @@ class TaskManager: ObservableObject {
                 recognizedText: latest.recognizedText,
                 carryoverGroupID: seriesID,
                 carriedFromDate: latestDay,
-                customTabID: latest.customTabID
+                customTabID: latest.customTabID,
+                notificationLeadMinutes: latest.notificationLeadMinutes
             ))
         }
 
@@ -914,8 +962,12 @@ class TaskManager: ObservableObject {
                 let data = try Data(contentsOf: stateURL)
                 let state = try JSONDecoder().decode(PlannerState.self, from: data)
                 try state.validate()
-                customTabs = state.tabs
-                tasks = state.tasks
+                let migratedState = state.migratedToCurrentVersion
+                customTabs = migratedState.tabs
+                tasks = migratedState.tasks
+                if state.version != PlannerState.supportedVersion {
+                    try writeState(migratedState)
+                }
                 return
             }
 
@@ -946,9 +998,51 @@ class TaskManager: ObservableObject {
         )
     }
 
-    private func presentError(title: String, message: String, underlyingError: Error? = nil) {
+    func refreshForActiveState() {
+        performDailyRollover()
+        reconcileNotifications()
+    }
+
+    private func reconcileNotifications(requestAuthorization: Bool = false) {
+        notificationSyncTask?.cancel()
+        let taskSnapshot = tasks
+        let manager = notificationManager
+        notificationSyncTask = Task { [weak self] in
+            do {
+                let outcome = try await manager.reconcile(
+                    tasks: taskSnapshot,
+                    requestAuthorization: requestAuthorization
+                )
+                guard requestAuthorization, outcome == .permissionDenied else { return }
+                self?.presentError(
+                    title: "通知が許可されていません",
+                    message: "設定アプリの「通知」から、このアプリの通知を許可してください。通知設定は予定に保存されています。",
+                    showsSettingsButton: true
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.presentError(
+                    title: "通知を予約できませんでした",
+                    message: "予定と通知設定は保存されています。アプリを開き直すと再予約を試みます。",
+                    underlyingError: error
+                )
+            }
+        }
+    }
+
+    private func presentError(
+        title: String,
+        message: String,
+        underlyingError: Error? = nil,
+        showsSettingsButton: Bool = false
+    ) {
         let detail = underlyingError.map { "\n\n詳細: \($0.localizedDescription)" } ?? ""
-        let alert = AppAlertMessage(title: title, message: message + detail)
+        let alert = AppAlertMessage(
+            title: title,
+            message: message + detail,
+            showsSettingsButton: showsSettingsButton
+        )
 
         DispatchQueue.main.async { [weak self] in
             self?.activeAlert = alert
@@ -1301,13 +1395,7 @@ struct ContentView: View {
                 SettingsView(store: store, storeManager: storeManager)
             }
         }
-        .alert(item: activeErrorAlert) { alert in
-            Alert(
-                title: Text(alert.title),
-                message: Text(alert.message),
-                dismissButton: .default(Text("OK"))
-            )
-        }
+        .alert(item: activeErrorAlert) { makeAlert(for: $0) }
         .sheet(item: $tabEditorMode) { mode in
             TabEditorView(store: store, mode: mode) { tab in
                 selectedDestination = .customTab(tab.id)
@@ -1337,7 +1425,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                store.performDailyRollover()
+                store.refreshForActiveState()
             }
         }
         .onChange(of: store.customTabs) { tabs in
@@ -1359,6 +1447,25 @@ struct ContentView: View {
             store.reportTabError(error)
             return false
         }
+    }
+
+    private func makeAlert(for alert: AppAlertMessage) -> Alert {
+        if alert.showsSettingsButton {
+            return Alert(
+                title: Text(alert.title),
+                message: Text(alert.message),
+                primaryButton: .default(Text("設定を開く")) {
+                    guard let settingsURL = URL(string: UIApplication.openSettingsURLString) else { return }
+                    UIApplication.shared.open(settingsURL)
+                },
+                secondaryButton: .cancel(Text("後で"))
+            )
+        }
+        return Alert(
+            title: Text(alert.title),
+            message: Text(alert.message),
+            dismissButton: .default(Text("OK"))
+        )
     }
 }
 
@@ -2023,8 +2130,6 @@ struct TaskRowView: View {
     let isReadOnly: Bool
     let showsTabBadge: Bool
     @State private var showTimePicker = false
-    @State private var tempStart = Date()
-    @State private var tempEnd = Date()
     @State private var localDrawingData: Data
     @State private var pulseScale: CGFloat = 1.0
     
@@ -2086,8 +2191,6 @@ struct TaskRowView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     guard !isReadOnly else { return }
-                    tempStart = task.startDate
-                    tempEnd = task.endDate
                     showTimePicker = true
                 } label: {
                     HStack {
@@ -2096,6 +2199,9 @@ struct TaskRowView: View {
                         Text(task.endDate, style: .time)
                         if task.isImportant {
                             Image(systemName: "star.fill").foregroundColor(.orange).font(.caption)
+                        }
+                        if task.notificationLeadMinutes != nil {
+                            Image(systemName: "bell.fill").foregroundColor(.orange).font(.caption)
                         }
                         if task.isCarriedOver {
                             Text("繰越")
@@ -2231,40 +2337,7 @@ struct TaskRowView: View {
             }
         }
         .sheet(isPresented: $showTimePicker) {
-            VStack(spacing: 0) {
-                HStack {
-                    Button("キャンセル") { showTimePicker = false }
-                        .foregroundColor(.red)
-                    Spacer()
-                    Text("時間を編集").font(.headline)
-                    Spacer()
-                    Button("保存") {
-                        store.updateTime(id: task.id, start: tempStart, end: tempEnd)
-                        showTimePicker = false
-                    }
-                    .font(.headline)
-                }
-                .padding()
-                .background(Color(UIColor.secondarySystemBackground))
-                
-                HStack(spacing: 20) {
-                    VStack {
-                        Text("開始").font(.caption).foregroundColor(.secondary)
-                        DatePicker("", selection: $tempStart, displayedComponents: .hourAndMinute)
-                            .datePickerStyle(.wheel)
-                            .labelsHidden()
-                    }
-                    Image(systemName: "arrow.right").foregroundColor(.secondary)
-                    VStack {
-                        Text("終了").font(.caption).foregroundColor(.secondary)
-                        DatePicker("", selection: $tempEnd, in: tempStart..., displayedComponents: .hourAndMinute)
-                            .datePickerStyle(.wheel)
-                            .labelsHidden()
-                    }
-                }
-                .padding()
-                Spacer()
-            }
+            ScheduleEditorView(task: task, store: store)
         }
     }
 
