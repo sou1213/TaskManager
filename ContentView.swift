@@ -125,6 +125,7 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var carriedFromDate: Date? = nil
     var customTabID: UUID? = nil
     var notificationLeadMinutes: Int? = nil
+    var preventsAutomaticCarryover: Bool? = nil
 
     var seriesID: UUID {
         carryoverGroupID ?? id
@@ -167,7 +168,7 @@ struct TaskDragPayload: Codable, Transferable {
 }
 
 struct PlannerState: Codable {
-    static let supportedVersion = 2
+    static let supportedVersion = 3
 
     let version: Int
     var tabs: [CustomTaskTab]
@@ -180,7 +181,7 @@ struct PlannerState: Codable {
     }
 
     func validate() throws {
-        guard version == 1 || version == Self.supportedVersion else {
+        guard (1...Self.supportedVersion).contains(version) else {
             throw PlannerStateError.unsupportedVersion(version)
         }
 
@@ -251,7 +252,7 @@ enum PlannerStateError: LocalizedError {
 }
 
 struct PlannerBackup: Codable {
-    static let currentVersion = 3
+    static let currentVersion = 4
 
     let version: Int
     let createdAt: Date
@@ -706,8 +707,23 @@ class TaskManager: ObservableObject {
     }
     
     func delete(_ task: TaskItem) {
+        let seriesID = task.seriesID
+        let latestSeriesRecordID = tasks
+            .filter { $0.seriesID == seriesID }
+            .max(by: { $0.startDate < $1.startDate })?.id
+        let isLatestSeriesRecord = latestSeriesRecordID == task.id
+
         ocrTimers[task.id]?.invalidate()
-        withAnimation { tasks.removeAll { $0.id == task.id } }
+        withAnimation {
+            tasks.removeAll { $0.id == task.id }
+
+            if isLatestSeriesRecord,
+               let previousIndex = tasks.indices
+                .filter({ tasks[$0].seriesID == seriesID })
+                .max(by: { tasks[$0].startDate < tasks[$1].startDate }) {
+                tasks[previousIndex].preventsAutomaticCarryover = true
+            }
+        }
         saveState()
         reconcileNotifications()
     }
@@ -902,7 +918,9 @@ class TaskManager: ObservableObject {
             guard let latest = records.max(by: { $0.startDate < $1.startDate }) else { continue }
             let latestDay = calendar.startOfDay(for: latest.startDate)
 
-            guard latestDay < today, !latest.isCompleted else { continue }
+            guard latestDay < today,
+                  !latest.isCompleted,
+                  latest.preventsAutomaticCarryover != true else { continue }
             guard !records.contains(where: {
                 calendar.isDate($0.startDate, inSameDayAs: today)
             }) else { continue }
@@ -1743,9 +1761,30 @@ struct CompletedSection: View {
     @ObservedObject var canvasController: CanvasSessionController
     let search: String
     let scope: TaskListScope
+    let date: Date
+    let isReadOnly: Bool
+    let allowsCompletion: Bool
+
+    init(
+        store: TaskManager,
+        canvasController: CanvasSessionController,
+        search: String,
+        scope: TaskListScope,
+        date: Date = Date(),
+        isReadOnly: Bool = false,
+        allowsCompletion: Bool = true
+    ) {
+        self.store = store
+        self.canvasController = canvasController
+        self.search = search
+        self.scope = scope
+        self.date = date
+        self.isReadOnly = isReadOnly
+        self.allowsCompletion = allowsCompletion
+    }
 
     var tasks: [TaskItem] {
-        store.completedTasksFor(date: Date(), search: search, scope: scope)
+        store.completedTasksFor(date: date, search: search, scope: scope)
     }
 
     var body: some View {
@@ -1780,6 +1819,8 @@ struct CompletedSection: View {
                             task: task,
                             store: store,
                             canvasController: canvasController,
+                            isReadOnly: isReadOnly,
+                            allowsCompletion: allowsCompletion,
                             showsTabBadge: scope == .allToday
                         )
                     }
@@ -1801,7 +1842,11 @@ struct HistoryView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     ForEach(Period.allCases, id: \.self) { period in
-                        let periodTasks = store.tasksFor(date: date, period: period)
+                        let periodTasks = store.tasksFor(
+                            date: date,
+                            period: period,
+                            completionState: false
+                        )
                         if !periodTasks.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
@@ -1819,12 +1864,23 @@ struct HistoryView: View {
                                         task: task,
                                         store: store,
                                         canvasController: canvasController,
-                                        isReadOnly: true
+                                        isReadOnly: true,
+                                        allowsCompletion: true
                                     )
                                 }
                             }
                         }
                     }
+
+                    CompletedSection(
+                        store: store,
+                        canvasController: canvasController,
+                        search: "",
+                        scope: .allToday,
+                        date: date,
+                        isReadOnly: true,
+                        allowsCompletion: true
+                    )
                 }
                 .padding(.vertical)
             }
@@ -2128,6 +2184,7 @@ struct TaskRowView: View {
     @ObservedObject var store: TaskManager
     @ObservedObject var canvasController: CanvasSessionController
     let isReadOnly: Bool
+    let allowsCompletion: Bool
     let showsTabBadge: Bool
     @State private var showTimePicker = false
     @State private var localDrawingData: Data
@@ -2138,12 +2195,14 @@ struct TaskRowView: View {
         store: TaskManager,
         canvasController: CanvasSessionController,
         isReadOnly: Bool = false,
+        allowsCompletion: Bool = true,
         showsTabBadge: Bool = true
     ) {
         self.task = task
         self.store = store
         self.canvasController = canvasController
         self.isReadOnly = isReadOnly
+        self.allowsCompletion = allowsCompletion
         self.showsTabBadge = showsTabBadge
         self._localDrawingData = State(initialValue: task.drawingData)
     }
@@ -2163,7 +2222,7 @@ struct TaskRowView: View {
                 
                 // チェックマーク
                 Button {
-                    guard !isReadOnly else { return }
+                    guard allowsCompletion else { return }
                     if !task.isCompleted {
                         // パルスエフェクト発動
                         pulseScale = 1.0
@@ -2183,7 +2242,7 @@ struct TaskRowView: View {
                         .scaleEffect(pulseScale > 1.0 ? 1.2 : 1.0)
                         .animation(.spring(response: 0.3, dampingFraction: 0.5), value: pulseScale)
                 }
-                .disabled(isReadOnly)
+                .disabled(!allowsCompletion)
             }
             .frame(width: 40, height: 40)
             .padding(.top, 8)
