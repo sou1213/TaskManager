@@ -417,11 +417,6 @@ enum Period: String, CaseIterable {
     }
 }
 
-enum DrawingTool {
-    case pen
-    case eraser
-}
-
 enum TaskListScope: Hashable {
     case allToday
     case customTab(UUID)
@@ -472,7 +467,6 @@ class TaskManager: ObservableObject {
     @Published var tasks: [TaskItem] = []
     @Published var customTabs: [CustomTaskTab] = []
     @Published var collapsedPeriods: Set<Period> = []
-    @Published var currentTool: DrawingTool = .pen
     @Published var activeAlert: AppAlertMessage?
     @Published var isCompletedCollapsed = true
     
@@ -497,12 +491,6 @@ class TaskManager: ObservableObject {
         }
     }
     
-    func toggleTool() {
-        withAnimation {
-            currentTool = (currentTool == .pen) ? .eraser : .pen
-        }
-    }
-
     @discardableResult
     func createTab(named rawName: String) throws -> CustomTaskTab {
         let name = try validatedTabName(rawName)
@@ -1069,7 +1057,7 @@ class TaskManager: ObservableObject {
 }
 
 // ==========================================
-// Canvas（シンプル版：PKToolPickerなし + ダブルタップ対応）
+// Canvas（PencilKit標準ツールパレット対応）
 // ==========================================
 
 private final class WeakCanvasReference {
@@ -1080,18 +1068,159 @@ private final class WeakCanvasReference {
     }
 }
 
-private final class TaskCanvasView: PKCanvasView {
+/// Prepare the selected tool before PencilKit's drawing recognizer receives a touch.
+class ToolPickerCanvasView: PKCanvasView {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        PencilToolPickerRegistry.shared.prepare(self)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        if !isFirstResponder {
+            PencilToolPickerRegistry.shared.prepare(self)
+        }
+        return super.becomeFirstResponder()
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if isUserInteractionEnabled && !isFirstResponder {
+            _ = becomeFirstResponder()
+        }
+        super.touchesBegan(touches, with: event)
+    }
+}
+
+private final class TaskCanvasView: ToolPickerCanvasView {
     private let taskUndoManager = UndoManager()
+    var inputFocusDidChange: ((TaskCanvasView, Bool) -> Void)?
 
     override var undoManager: UndoManager? {
         taskUndoManager
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let didBecomeFirstResponder = super.becomeFirstResponder()
+        if didBecomeFirstResponder {
+            inputFocusDidChange?(self, true)
+        }
+        return didBecomeFirstResponder
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let wasFirstResponder = isFirstResponder
+        let didResignFirstResponder = super.resignFirstResponder()
+        if wasFirstResponder && didResignFirstResponder {
+            inputFocusDidChange?(self, false)
+        }
+        return didResignFirstResponder
+    }
+
+}
+
+private final class WindowToolPickerEntry: NSObject, PKToolPickerObserver {
+    weak var window: UIWindow?
+    weak var activeCanvas: PKCanvasView?
+    let toolPicker = PKToolPicker()
+    let canvases = NSHashTable<PKCanvasView>.weakObjects()
+
+    init(window: UIWindow) {
+        self.window = window
+        super.init()
+        toolPicker.addObserver(self)
+    }
+
+    func toolPickerSelectedToolItemDidChange(_ toolPicker: PKToolPicker) {
+        // Inactive canvases need the current tool before their first stroke,
+        // but should not receive palette visibility or ruler notifications.
+        for canvas in canvases.allObjects where canvas !== activeCanvas {
+            canvas.toolPickerSelectedToolItemDidChange(toolPicker)
+        }
+    }
+}
+
+/// Shares one system PencilKit palette per window while keeping canvas references weak.
+final class PencilToolPickerRegistry {
+    static let shared = PencilToolPickerRegistry()
+
+    private var entries: [ObjectIdentifier: WindowToolPickerEntry] = [:]
+
+    /// Keep mounted canvases in sync even when another canvas owns the palette.
+    /// Registering only after focus changes is too late for the first stroke.
+    func prepare(_ canvas: PKCanvasView) {
+        removeReleasedWindows()
+
+        for entry in entries.values where entry.window !== canvas.window {
+            detach(canvas, from: entry)
+        }
+        guard let window = canvas.window else { return }
+
+        let windowID = ObjectIdentifier(window)
+        let entry: WindowToolPickerEntry
+        if let existingEntry = entries[windowID] {
+            entry = existingEntry
+        } else {
+            entry = WindowToolPickerEntry(window: window)
+            entries[windowID] = entry
+        }
+
+        if !entry.canvases.contains(canvas) {
+            entry.canvases.add(canvas)
+            canvas.toolPickerSelectedToolItemDidChange(entry.toolPicker)
+        }
+    }
+
+    func show(for canvas: PKCanvasView) {
+        prepare(canvas)
+        guard let window = canvas.window,
+              let entry = entries[ObjectIdentifier(window)] else { return }
+
+        if let previousCanvas = entry.activeCanvas, previousCanvas !== canvas {
+            entry.toolPicker.setVisible(false, forFirstResponder: previousCanvas)
+            entry.toolPicker.removeObserver(previousCanvas)
+            previousCanvas.isRulerActive = false
+        }
+        if entry.activeCanvas !== canvas {
+            entry.toolPicker.addObserver(canvas)
+        }
+        entry.activeCanvas = canvas
+        entry.toolPicker.setVisible(true, forFirstResponder: canvas)
+    }
+
+    func hide(for canvas: PKCanvasView) {
+        for entry in entries.values where entry.activeCanvas === canvas {
+            entry.toolPicker.setVisible(false, forFirstResponder: canvas)
+            entry.toolPicker.removeObserver(canvas)
+            canvas.isRulerActive = false
+            entry.activeCanvas = nil
+        }
+        removeReleasedWindows()
+    }
+
+    func detach(_ canvas: PKCanvasView) {
+        for entry in entries.values {
+            detach(canvas, from: entry)
+        }
+        removeReleasedWindows()
+    }
+
+    private func detach(_ canvas: PKCanvasView, from entry: WindowToolPickerEntry) {
+        guard entry.canvases.contains(canvas) else { return }
+        if entry.activeCanvas === canvas {
+            entry.toolPicker.setVisible(false, forFirstResponder: canvas)
+            entry.activeCanvas = nil
+        }
+        canvas.isRulerActive = false
+        entry.toolPicker.removeObserver(canvas)
+        entry.canvases.remove(canvas)
+    }
+
+    private func removeReleasedWindows() {
+        entries = entries.filter { $0.value.window != nil }
     }
 }
 
 final class CanvasSessionController: ObservableObject {
     @Published private(set) var activeTaskID: UUID?
-    @Published private(set) var canUndo = false
-    @Published private(set) var canRedo = false
 
     private var canvases: [UUID: WeakCanvasReference] = [:]
 
@@ -1104,69 +1233,35 @@ final class CanvasSessionController: ObservableObject {
         canvases.removeValue(forKey: taskID)
         if activeTaskID == taskID {
             activeTaskID = nil
-            canUndo = false
-            canRedo = false
         }
     }
 
     func activate(_ canvas: PKCanvasView, for taskID: UUID) {
         register(canvas, for: taskID)
         activeTaskID = taskID
-        refreshAvailability()
+    }
+
+    func deactivate(_ canvas: PKCanvasView, for taskID: UUID) {
+        guard activeTaskID == taskID, canvases[taskID]?.canvas === canvas else { return }
+        activeTaskID = nil
     }
 
     func releaseInputFocus() {
         activeCanvas?.resignFirstResponder()
     }
 
-    func drawingDidChange(for taskID: UUID) {
-        guard activeTaskID == taskID else { return }
-        refreshAvailability()
-    }
-
-    func undo() {
-        guard let canvas = activeCanvas else {
-            clearUnavailableCanvas()
-            return
-        }
-        canvas.undoManager?.undo()
-        refreshAvailability()
-    }
-
-    func redo() {
-        guard let canvas = activeCanvas else {
-            clearUnavailableCanvas()
-            return
-        }
-        canvas.undoManager?.redo()
-        refreshAvailability()
-    }
-
     private var activeCanvas: PKCanvasView? {
         guard let activeTaskID else { return nil }
         return canvases[activeTaskID]?.canvas
-    }
-
-    private func refreshAvailability() {
-        canUndo = activeCanvas?.undoManager?.canUndo ?? false
-        canRedo = activeCanvas?.undoManager?.canRedo ?? false
-    }
-
-    private func clearUnavailableCanvas() {
-        activeTaskID = nil
-        canUndo = false
-        canRedo = false
     }
 }
 
 struct CanvasView: UIViewRepresentable {
     let taskID: UUID
     @Binding var data: Data
-    var tool: DrawingTool
     var isCompleted: Bool
     var sessionController: CanvasSessionController?
     var onUpdate: (Data) -> Void
-    var onDoubleTap: () -> Void
     
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     
@@ -1176,13 +1271,11 @@ struct CanvasView: UIViewRepresentable {
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.delegate = context.coordinator
+        canvas.inputFocusDidChange = { [weak coordinator = context.coordinator] canvas, isFocused in
+            coordinator?.inputFocusDidChange(for: canvas, isFocused: isFocused)
+        }
         sessionController?.register(canvas, for: taskID)
-        
-        // Apple Pencil ダブルタップ
-        let pencilInteraction = UIPencilInteraction()
-        pencilInteraction.delegate = context.coordinator
-        canvas.addInteraction(pencilInteraction)
-        
+
         return canvas
     }
     
@@ -1195,26 +1288,22 @@ struct CanvasView: UIViewRepresentable {
                 canvas.drawing = d
                 canvas.undoManager?.removeAllActions()
                 context.coordinator.isApplyingExternalDrawing = false
-                sessionController?.drawingDidChange(for: taskID)
             }
             context.coordinator.lastData = data
         }
         
-        // ツール切替
-        if tool == .eraser {
-            canvas.tool = PKEraserTool(.bitmap)
-        } else {
-            canvas.tool = PKInkingTool(.pen, width: CGFloat(5))
-        }
-        
         canvas.isUserInteractionEnabled = !isCompleted
+        if isCompleted && canvas.isFirstResponder {
+            canvas.resignFirstResponder()
+        }
     }
 
     static func dismantleUIView(_ canvas: PKCanvasView, coordinator: Coordinator) {
+        PencilToolPickerRegistry.shared.detach(canvas)
         coordinator.parent.sessionController?.unregister(canvas, for: coordinator.parent.taskID)
     }
     
-    class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
+    class Coordinator: NSObject, PKCanvasViewDelegate {
         var parent: CanvasView
         var lastData = Data()
         var isApplyingExternalDrawing = false
@@ -1227,20 +1316,20 @@ struct CanvasView: UIViewRepresentable {
             parent.data = newData
             lastData = newData
             parent.onUpdate(newData)
-            parent.sessionController?.drawingDidChange(for: parent.taskID)
         }
 
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
             parent.sessionController?.activate(canvasView, for: parent.taskID)
         }
 
-        func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-            parent.sessionController?.drawingDidChange(for: parent.taskID)
-        }
-        
-        // Apple Pencil ダブルタップ
-        func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-            parent.onDoubleTap()
+        func inputFocusDidChange(for canvas: PKCanvasView, isFocused: Bool) {
+            if isFocused {
+                parent.sessionController?.activate(canvas, for: parent.taskID)
+                PencilToolPickerRegistry.shared.show(for: canvas)
+            } else {
+                PencilToolPickerRegistry.shared.hide(for: canvas)
+                parent.sessionController?.deactivate(canvas, for: parent.taskID)
+            }
         }
     }
 }
@@ -1279,6 +1368,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject var store = TaskManager()
     @StateObject var storeManager = StoreManager()
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var selectedDestination: SidebarDestination = .today
     @State private var tabEditorMode: TabEditorMode?
     @State private var pendingTabDeletion: CustomTaskTab?
@@ -1299,7 +1389,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List {
                 Section("メイン") {
                     Button { selectedDestination = .today } label: {
@@ -1441,12 +1531,12 @@ struct ContentView: View {
         } message: { _ in
             Text("タスク本体は削除せず、すべての所属を解除します。")
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 store.refreshForActiveState()
             }
         }
-        .onChange(of: store.customTabs) { tabs in
+        .onChange(of: store.customTabs) { _, tabs in
             if case .customTab(let id) = selectedDestination,
                !tabs.contains(where: { $0.id == id }) {
                 selectedDestination = .today
@@ -1484,6 +1574,13 @@ struct ContentView: View {
             message: Text(alert.message),
             dismissButton: .default(Text("OK"))
         )
+    }
+}
+
+struct PlannerBackground: View {
+    var body: some View {
+        Color(UIColor.systemGroupedBackground)
+            .ignoresSafeArea()
     }
 }
 
@@ -1562,7 +1659,7 @@ private struct TabEditorView: View {
                 isNameFocused = true
             }
         }
-        .onChange(of: name) { _ in
+        .onChange(of: name) {
             errorMessage = nil
         }
         .onDisappear {
@@ -1611,10 +1708,10 @@ struct TodayView: View {
     
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            Color(UIColor.systemGroupedBackground).ignoresSafeArea()
+            PlannerBackground()
             
             ScrollView {
-                VStack(spacing: 20) {
+                VStack(spacing: 0) {
                     ForEach(Period.allCases, id: \.self) { period in
                         PeriodSection(
                             store: store,
@@ -1631,51 +1728,17 @@ struct TodayView: View {
                         scope: scope
                     )
                 }
-                .padding(.vertical)
+                .padding(.top, 8)
                 .padding(.bottom, 100)
             }
             
-            HStack(spacing: 12) {
-                Button { canvasController.undo() } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.title3.bold())
-                        .foregroundColor(.white)
-                        .frame(width: 46, height: 46)
-                        .background(canvasController.canUndo ? Color.blue : Color.gray)
-                        .clipShape(Circle())
-                        .shadow(radius: 3)
-                }
-                .disabled(!canvasController.canUndo)
-                .accessibilityLabel("手書きを取り消す")
-
-                Button { canvasController.redo() } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.title3.bold())
-                        .foregroundColor(.white)
-                        .frame(width: 46, height: 46)
-                        .background(canvasController.canRedo ? Color.blue : Color.gray)
-                        .clipShape(Circle())
-                        .shadow(radius: 3)
-                }
-                .disabled(!canvasController.canRedo)
-                .accessibilityLabel("手書きをやり直す")
-
-                Button { store.toggleTool() } label: {
-                    Image(systemName: store.currentTool == .eraser ? "pencil.tip" : "eraser.fill")
-                        .font(.title2)
-                        .foregroundColor(.white)
-                        .frame(width: 50, height: 50)
-                        .background(store.currentTool == .eraser ? Color.blue : Color.orange)
-                        .clipShape(Circle())
-                        .shadow(radius: 3)
-                }
-            }
-            .padding(24)
+            addTaskButton
+                .padding(24)
         }
         .navigationTitle(title)
         .searchable(text: $search, prompt: "検索")
         .searchFocused($isSearchFocused)
-        .onChange(of: isSearchFocused) { isFocused in
+        .onChange(of: isSearchFocused) { _, isFocused in
             if isFocused {
                 canvasController.releaseInputFocus()
             }
@@ -1683,6 +1746,45 @@ struct TodayView: View {
         .onDisappear {
             canvasController.releaseInputFocus()
         }
+    }
+
+    @ViewBuilder
+    private var addTaskButton: some View {
+        if #available(iOS 26.0, *) {
+            Button(action: addTaskForCurrentPeriod) {
+                Image(systemName: "plus")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(width: 52, height: 52)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .accessibilityLabel("現在の時間帯に予定を追加")
+        } else {
+            Button(action: addTaskForCurrentPeriod) {
+                Image(systemName: "plus")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 52, height: 52)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay {
+                        Circle()
+                            .stroke(Color(UIColor.separator).opacity(0.35), lineWidth: 0.5)
+                    }
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("現在の時間帯に予定を追加")
+        }
+    }
+
+    private func addTaskForCurrentPeriod() {
+        let now = Date()
+        store.addTask(
+            in: store.getPeriod(now),
+            scope: scope,
+            referenceDate: now
+        )
     }
 }
 
@@ -1704,54 +1806,43 @@ struct PeriodSection: View {
         )
     }
     
-    var isCollapsed: Bool {
-        store.collapsedPeriods.contains(period)
-    }
-    
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button {
-                    store.toggleCollapse(for: period)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: period.icon).foregroundColor(.orange)
-                        Text(period.rawValue).font(.title3.bold())
-                        Text("\(tasks.count)").font(.caption).foregroundColor(.secondary)
-                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 0) {
+            periodHeader
+
+            ForEach(tasks) { task in
+                TaskRowView(
+                    task: task,
+                    store: store,
+                    canvasController: canvasController,
+                    showsTabBadge: scope == .allToday
+                )
+            }
+        }
+    }
+
+    private var periodHeader: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(period.rawValue)
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
 
                 Spacer()
 
-                Button {
-                    store.addTask(in: period, scope: scope)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.headline.bold())
-                        .foregroundColor(.white)
-                        .frame(width: 34, height: 34)
-                        .background(Color.blue)
-                        .clipShape(Circle())
+                if !tasks.isEmpty {
+                    Text(tasks.count, format: .number)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                 }
-                .accessibilityLabel("\(period.rawValue)の予定を追加")
             }
             .padding(.horizontal)
-            .padding(.vertical, 8)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
-            if !isCollapsed {
-                ForEach(tasks) { task in
-                    TaskRowView(
-                        task: task,
-                        store: store,
-                        canvasController: canvasController,
-                        showsTabBadge: scope == .allToday
-                    )
-                }
-            }
+            Divider()
+                .overlay(Color(UIColor.separator))
+                .padding(.horizontal)
         }
     }
 }
@@ -1793,18 +1884,29 @@ struct CompletedSection: View {
                 store.toggleCompletedCollapse()
             } label: {
                 HStack {
-                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-                    Text("完了済み").font(.title3.bold())
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("完了済み")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(tasks.count)").font(.caption).foregroundColor(.secondary)
+                    Text("\(tasks.count)")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                     Image(systemName: store.isCompletedCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption).foregroundColor(.secondary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal)
-                .padding(.vertical, 8)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            Divider()
+                .overlay(Color(UIColor.separator))
+                .padding(.horizontal)
 
             if !store.isCompletedCollapsed {
                 if tasks.isEmpty {
@@ -1837,7 +1939,7 @@ struct HistoryView: View {
 
     var body: some View {
         ZStack {
-            Color(UIColor.systemGroupedBackground).ignoresSafeArea()
+            PlannerBackground()
 
             ScrollView {
                 VStack(spacing: 20) {
@@ -1850,7 +1952,7 @@ struct HistoryView: View {
                         if !periodTasks.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Image(systemName: period.icon).foregroundColor(.orange)
+                                    Image(systemName: period.icon).foregroundStyle(.secondary)
                                     Text(period.rawValue).font(.title3.bold())
                                     Spacer()
                                     Text("\(periodTasks.count)")
@@ -2250,6 +2352,7 @@ struct TaskRowView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     guard !isReadOnly else { return }
+                    canvasController.releaseInputFocus()
                     showTimePicker = true
                 } label: {
                     HStack {
@@ -2257,10 +2360,10 @@ struct TaskRowView: View {
                         Text("~")
                         Text(task.endDate, style: .time)
                         if task.isImportant {
-                            Image(systemName: "star.fill").foregroundColor(.orange).font(.caption)
+                            Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
                         }
                         if task.notificationLeadMinutes != nil {
-                            Image(systemName: "bell.fill").foregroundColor(.orange).font(.caption)
+                            Image(systemName: "bell.fill").foregroundStyle(.blue).font(.caption)
                         }
                         if task.isCarriedOver {
                             Text("繰越")
@@ -2274,11 +2377,11 @@ struct TaskRowView: View {
                         if showsTabBadge, let tab = store.tab(for: task.customTabID) {
                             Label(tab.name, systemImage: "folder.fill")
                                 .font(.caption2.bold())
-                                .foregroundColor(.indigo)
+                                .foregroundColor(.blue)
                                 .lineLimit(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.indigo.opacity(0.12))
+                                .background(Color.blue.opacity(0.12))
                                 .clipShape(Capsule())
                         }
                     }
@@ -2294,17 +2397,12 @@ struct TaskRowView: View {
                     CanvasView(
                         taskID: task.id,
                         data: $localDrawingData,
-                        tool: store.currentTool,
                         isCompleted: task.isCompleted || isReadOnly,
                         sessionController: isReadOnly ? nil : canvasController,
                         onUpdate: { newData in
                             guard !isReadOnly else { return }
                             localDrawingData = newData
                             store.updateDrawing(id: task.id, data: newData)
-                        },
-                        onDoubleTap: {
-                            guard !isReadOnly else { return }
-                            store.toggleTool()
                         }
                     )
                     .opacity(task.isCompleted ? 0.5 : 1)
@@ -2321,6 +2419,15 @@ struct TaskRowView: View {
                     }
                 }
                 .frame(height: task.height)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(
+                            canvasController.activeTaskID == task.id && !isReadOnly
+                                ? Color.accentColor
+                                : Color(UIColor.separator).opacity(0.35),
+                            lineWidth: canvasController.activeTaskID == task.id && !isReadOnly ? 1.5 : 0.5
+                        )
+                }
             }
             
             if !isReadOnly {
@@ -2342,20 +2449,26 @@ struct TaskRowView: View {
                         .foregroundColor(.gray)
                         .padding(8)
                 }
+                // PKCanvasView must remain first responder while drawing so that
+                // PencilKit can own the tool picker. Release that focus as soon
+                // as the menu press begins, before iPadOS presents the menu and
+                // attempts to restore a software input view for the responder.
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            canvasController.releaseInputFocus()
+                        }
+                )
             }
         }
-        .padding()
-        .background(Color(UIColor.systemBackground))
-        .cornerRadius(16)
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(
-                    canvasController.activeTaskID == task.id && !isReadOnly ? Color.blue : Color.clear,
-                    lineWidth: 2
-                )
-        }
         .padding(.horizontal)
-        .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+        .padding(.vertical, 10)
+        .overlay(alignment: .bottom) {
+            Divider()
+                .overlay(Color(UIColor.separator))
+                .padding(.leading, 64)
+                .padding(.horizontal)
+        }
         .modifier(TaskDragSourceModifier(task: task, isEnabled: !isReadOnly))
         .contextMenu {
             if !isReadOnly {
@@ -2390,7 +2503,7 @@ struct TaskRowView: View {
                 }
             }
         }
-        .onChange(of: task.drawingData) { newDrawingData in
+        .onChange(of: task.drawingData) { _, newDrawingData in
             if localDrawingData != newDrawingData {
                 localDrawingData = newDrawingData
             }

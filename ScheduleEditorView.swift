@@ -167,6 +167,31 @@ private enum HandwrittenTimeRecognizer {
     }
 }
 
+private protocol HandwrittenTimeCanvasFocusDelegate: AnyObject {
+    func canvasDidBecomeFirstResponder(_ canvas: PKCanvasView)
+    func canvasDidResignFirstResponder(_ canvas: PKCanvasView)
+}
+
+private final class HandwrittenTimeCanvasView: ToolPickerCanvasView {
+    weak var focusDelegate: HandwrittenTimeCanvasFocusDelegate?
+
+    override func becomeFirstResponder() -> Bool {
+        let becameFirstResponder = super.becomeFirstResponder()
+        if becameFirstResponder {
+            focusDelegate?.canvasDidBecomeFirstResponder(self)
+        }
+        return becameFirstResponder
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resignedFirstResponder = super.resignFirstResponder()
+        if resignedFirstResponder {
+            focusDelegate?.canvasDidResignFirstResponder(self)
+        }
+        return resignedFirstResponder
+    }
+}
+
 private struct HandwrittenTimeCanvas: UIViewRepresentable {
     @Binding var drawing: PKDrawing
     let onDrawingChanged: (PKDrawing) -> Void
@@ -175,20 +200,30 @@ private struct HandwrittenTimeCanvas: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> PKCanvasView {
-        let canvas = PKCanvasView()
+    func makeUIView(context: Context) -> HandwrittenTimeCanvasView {
+        let canvas = HandwrittenTimeCanvasView()
         canvas.delegate = context.coordinator
+        canvas.focusDelegate = context.coordinator
         canvas.drawingPolicy = .pencilOnly
-        canvas.tool = PKInkingTool(.pen, color: .black, width: 5)
-        canvas.backgroundColor = .white
+        canvas.tool = PKInkingTool(.pen, color: .label, width: 5)
+        canvas.backgroundColor = .secondarySystemGroupedBackground
         canvas.isOpaque = true
         canvas.isScrollEnabled = false
         canvas.layer.cornerRadius = 12
         canvas.clipsToBounds = true
+
+        let tapRecognizer = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.activateCanvas(_:))
+        )
+        tapRecognizer.cancelsTouchesInView = false
+        tapRecognizer.delegate = context.coordinator
+        canvas.addGestureRecognizer(tapRecognizer)
+
         return canvas
     }
 
-    func updateUIView(_ canvas: PKCanvasView, context: Context) {
+    func updateUIView(_ canvas: HandwrittenTimeCanvasView, context: Context) {
         context.coordinator.parent = self
         guard canvas.drawing.dataRepresentation() != drawing.dataRepresentation() else { return }
         context.coordinator.isApplyingExternalDrawing = true
@@ -196,10 +231,20 @@ private struct HandwrittenTimeCanvas: UIViewRepresentable {
         context.coordinator.isApplyingExternalDrawing = false
     }
 
-    final class Coordinator: NSObject, PKCanvasViewDelegate {
+    static func dismantleUIView(
+        _ canvas: HandwrittenTimeCanvasView,
+        coordinator: Coordinator
+    ) {
+        PencilToolPickerRegistry.shared.detach(canvas)
+        canvas.focusDelegate = nil
+    }
+
+    final class Coordinator: NSObject,
+        PKCanvasViewDelegate,
+        HandwrittenTimeCanvasFocusDelegate,
+        UIGestureRecognizerDelegate {
         var parent: HandwrittenTimeCanvas
         var isApplyingExternalDrawing = false
-
         init(parent: HandwrittenTimeCanvas) {
             self.parent = parent
         }
@@ -209,6 +254,44 @@ private struct HandwrittenTimeCanvas: UIViewRepresentable {
             parent.drawing = canvasView.drawing
             parent.onDrawingChanged(canvasView.drawing)
         }
+
+        @objc func activateCanvas(_ recognizer: UITapGestureRecognizer) {
+            guard let canvas = recognizer.view as? PKCanvasView else { return }
+            showToolPicker(for: canvas)
+            canvas.becomeFirstResponder()
+        }
+
+        func canvasDidBecomeFirstResponder(_ canvas: PKCanvasView) {
+            showToolPicker(for: canvas)
+        }
+
+        func canvasDidResignFirstResponder(_ canvas: PKCanvasView) {
+            PencilToolPickerRegistry.shared.hide(for: canvas)
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        private func showToolPicker(for canvas: PKCanvasView) {
+            PencilToolPickerRegistry.shared.show(for: canvas)
+        }
+    }
+}
+
+private extension View {
+    func scheduleContentSurface(cornerRadius: CGFloat = 20) -> some View {
+        background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
+        }
     }
 }
 
@@ -217,6 +300,11 @@ private enum ScheduleInputMode: String, CaseIterable, Identifiable {
     case wheel = "ホイール"
 
     var id: String { rawValue }
+}
+
+private enum WheelTimeStep {
+    case start
+    case end
 }
 
 private enum ReminderChoice: Hashable {
@@ -232,6 +320,7 @@ struct ScheduleEditorView: View {
     let task: TaskItem
 
     @State private var inputMode: ScheduleInputMode = .handwriting
+    @State private var wheelTimeStep: WheelTimeStep = .start
     @State private var tempStart: Date
     @State private var tempEnd: Date
     @State private var reminderChoice: ReminderChoice
@@ -292,29 +381,36 @@ struct ScheduleEditorView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text("現在  \(Self.timeString(task.startDate))〜\(Self.timeString(task.endDate))")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+            ZStack {
+                PlannerBackground()
 
-                    Picker("入力方法", selection: $inputMode) {
-                        ForEach(ScheduleInputMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text("現在  \(Self.timeString(task.startDate))〜\(Self.timeString(task.endDate))")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .scheduleContentSurface(cornerRadius: 12)
+
+                        Picker("入力方法", selection: $inputMode) {
+                            ForEach(ScheduleInputMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
-                    }
-                    .pickerStyle(.segmented)
+                        .pickerStyle(.segmented)
 
-                    if inputMode == .handwriting {
-                        handwritingEditor
-                    } else {
-                        wheelEditor
-                    }
+                        if inputMode == .handwriting {
+                            handwritingEditor
+                        } else {
+                            wheelEditor
+                        }
 
-                    Divider()
-                    reminderEditor
+                        reminderEditor
+                    }
+                    .padding()
+                    .containerRelativeFrame(.horizontal)
                 }
-                .padding()
             }
             .navigationTitle("時間と通知を編集")
             .navigationBarTitleDisplayMode(.inline)
@@ -406,7 +502,7 @@ struct ScheduleEditorView: View {
                 .frame(height: 120)
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                        .stroke(Color(uiColor: .separator), lineWidth: 0.5)
                 }
 
             if isRecognizing {
@@ -427,48 +523,77 @@ struct ScheduleEditorView: View {
             }
         }
         .padding()
-        .background(Color(UIColor.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .scheduleContentSurface()
     }
 
     private var wheelEditor: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("開始・終了時刻").font(.headline)
-            HStack(spacing: 16) {
-                VStack {
-                    Text("開始").font(.caption).foregroundColor(.secondary)
-                    DatePicker(
-                        "",
-                        selection: $tempStart,
-                        in: dayStart...dayEnd,
-                        displayedComponents: .hourAndMinute
-                    )
-                    .datePickerStyle(.wheel)
-                    .labelsHidden()
+            HStack {
+                Text(wheelTimeStep == .start ? "開始時刻を設定" : "終了時刻を設定")
+                    .font(.headline)
+                Spacer()
+                Text(wheelTimeStep == .start ? "1 / 2" : "2 / 2")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            DatePicker(
+                wheelTimeStep == .start ? "開始時刻" : "終了時刻",
+                selection: wheelTimeStep == .start ? $tempStart : $tempEnd,
+                in: wheelTimeStep == .start ? dayStart...dayEnd : tempStart...dayEnd,
+                displayedComponents: .hourAndMinute
+            )
+            .datePickerStyle(.wheel)
+            .labelsHidden()
+            .id(wheelTimeStep)
+            .frame(maxWidth: .infinity)
+
+            if wheelTimeStep == .start {
+                wheelStepButton("終了時刻へ", systemImage: "arrow.right") {
+                    wheelTimeStep = .end
                 }
-                Image(systemName: "arrow.right").foregroundColor(.secondary)
-                VStack {
-                    Text("終了").font(.caption).foregroundColor(.secondary)
-                    DatePicker(
-                        "",
-                        selection: $tempEnd,
-                        in: tempStart...dayEnd,
-                        displayedComponents: .hourAndMinute
-                    )
-                    .datePickerStyle(.wheel)
-                    .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                HStack {
+                    Text("開始  \(Self.timeString(tempStart))")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    wheelStepButton("変更", systemImage: "arrow.uturn.backward") {
+                        wheelTimeStep = .start
+                    }
+                    .accessibilityLabel("開始時刻を変更")
                 }
             }
 
-            if tempEnd <= tempStart {
+            if wheelTimeStep == .end && tempEnd <= tempStart {
                 Label("終了時刻は開始時刻より後にしてください。", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundColor(.red)
             }
         }
-        .onChange(of: tempStart) { newStart in
+        .padding()
+        .scheduleContentSurface()
+        .onChange(of: tempStart) { _, newStart in
             guard tempEnd <= newStart else { return }
             tempEnd = min(newStart.addingTimeInterval(3600), dayEnd)
+        }
+    }
+
+    @ViewBuilder
+    private func wheelStepButton(
+        _ title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        if #available(iOS 26.0, *) {
+            Button(title, systemImage: systemImage, action: action)
+                .buttonStyle(.glass)
+                .controlSize(.regular)
+        } else {
+            Button(title, systemImage: systemImage, action: action)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
         }
     }
 
@@ -506,7 +631,7 @@ struct ScheduleEditorView: View {
                     .pickerStyle(.wheel)
                     .frame(maxWidth: .infinity, maxHeight: 110)
                 }
-                .onChange(of: customHours) { hours in
+                .onChange(of: customHours) { _, hours in
                     if hours == 24 {
                         customMinutes = 0
                     }
@@ -528,6 +653,8 @@ struct ScheduleEditorView: View {
                 .foregroundColor(.orange)
             }
         }
+        .padding()
+        .scheduleContentSurface()
     }
 
     private var selectedRange: (start: Date, end: Date)? {
@@ -542,7 +669,8 @@ struct ScheduleEditorView: View {
             }
             return (start, end)
         case .wheel:
-            guard Calendar.current.isDate(tempStart, inSameDayAs: tempEnd),
+            guard wheelTimeStep == .end,
+                  Calendar.current.isDate(tempStart, inSameDayAs: tempEnd),
                   tempEnd > tempStart else {
                 return nil
             }
