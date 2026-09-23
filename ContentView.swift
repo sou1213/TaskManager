@@ -1732,8 +1732,10 @@ struct TodayView: View {
                 .padding(.bottom, 100)
             }
             
-            addTaskButton
-                .padding(24)
+            if search.isEmpty {
+                addTaskButton
+                    .padding(24)
+            }
         }
         .navigationTitle(title)
         .searchable(text: $search, prompt: "検索")
