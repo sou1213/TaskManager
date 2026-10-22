@@ -10,7 +10,7 @@ No task, backup, OCR, or notification schema changes are required.
 
 ## Verification
 
-Run `python3 scripts/verify.py` with Python 3.11+ and perform these simulator checks:
+Build the app using the command in `README.md`, run `python3 scripts/test_sync_safety.py`, and perform these simulator checks:
 
 1. Use separate test-only app storage with current and historical recognized text, multiple tabs and no tab, completed and incomplete records, and an empty recognized string.
 2. Search a shared word from Today and from an empty custom tab. Confirm all matching dates/tabs and statuses appear in newest-first order. Check Japanese partial matching and case folding.

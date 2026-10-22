@@ -15,7 +15,7 @@ Today displays a Japanese date, scoped completion summary, and a clear add actio
 
 ## Focused verification
 
-Run `python3 scripts/verify.py`, then check the actual app on a simulator:
+Build the app using the command in `README.md`, run `python3 scripts/test_sync_safety.py`, then check the actual app on a simulator:
 
 1. On an empty installation: add, select Pen if necessary, draw a stroke, complete, and dismiss. Relaunch and confirm the guide stays dismissed.
 2. Relaunch while a drawing step is in progress and verify task content and guide progress remain.

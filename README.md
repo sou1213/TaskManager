@@ -10,15 +10,19 @@ Open `TaskManager.xcodeproj` in Xcode and run the `TaskManager` scheme on an iOS
 xcodebuild -project TaskManager.xcodeproj -scheme TaskManager -destination 'generic/platform=iOS Simulator' -derivedDataPath .build/DerivedData CODE_SIGNING_ALLOWED=NO build
 ```
 
-## Work with coding agents
+## Tests
 
-Read `AGENTS.md` for repository rules. Plans go in `.plans/`, decisions in `.decisions/`, and current project guidance in `.project/`. Run the shared verification command before completing a change:
+On macOS with Xcode installed, run the revision-store and backup safety checks:
 
 ```sh
-source .venv/bin/activate
-python3 scripts/verify.py
+python3 scripts/test_sync_safety.py
 ```
 
-The local `.venv` is for the template's Python tools; Xcode builds the app. The checked-in CI workflow also runs the shared verification command. There is currently no automated app test target, so the runner's test phases remain disabled.
+The test harness compiles production store and Codable implementations with a PencilKit rendering stub. It does not verify actual CloudKit delivery or Apple Pencil behavior. GitHub CI runs this suite and the simulator build directly.
 
-The harness comes from [coding-agent-project-template](https://github.com/popyson1648/coding-agent-project-template). Its original instructions are in `README.ja.md`; template-origin files are covered by `LICENSE`.
+## Feature notes
+
+- [First-run guide and notification setup](docs/planner-first-run-guide.md)
+- [Global task search](docs/planner-global-search.md)
+- [CloudKit setup and remaining device checks](docs/cloudkit-sync.md)
+- [Custom task tabs and drawing interactions](docs/custom-task-tabs-v1.1.md)

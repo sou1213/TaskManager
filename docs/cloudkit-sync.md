@@ -41,7 +41,7 @@ Settings exposes on/off/pause, work in progress, pending changes, errors, manual
 
 ## Verification
 
-Run `python3 scripts/verify.py` with Python 3.11+ on macOS/Xcode. The enabled unit phase runs `python3 scripts/test_sync_safety.py`, compiling the actual store and Codable/backup-document implementations with a PencilKit rendering stub. It tests opaque drawing-byte preservation, not PencilKit recognition or real CloudKit. `tests/MakeSyncFixture.swift` creates isolated UI data via `--fixture-dir`; never point it at the real app container.
+On macOS with Xcode installed, build the app using the command in `README.md` and run `python3 scripts/test_sync_safety.py`. The safety suite compiles the actual store and Codable/backup-document implementations with a PencilKit rendering stub. It tests opaque drawing-byte preservation, not PencilKit recognition or real CloudKit. `tests/MakeSyncFixture.swift` creates isolated UI data via `--fixture-dir`; never point it at the real app container.
 
 Local UI checks covered conflict comparison/selection with retained versions, deleted-task recovery with a new ID and restart persistence, account gating and a fresh offline workspace retaining the old workspace, and a real PencilKit stroke saved locally. Native export opened Files. Save/import picker controls were unavailable through the simulator snapshot and native CUA was blocked by the locked Mac, so native file-picker round trip is still manual. Pure checks use the production backup decoder and verify additive import and pre-import archive compatibility.
 
