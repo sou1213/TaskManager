@@ -56,9 +56,8 @@ when = ["changed", "scheduled", "manual"]
 inputs = ["repository"]
 
 [phases.test_unit]
-enabled = false
-command = ""
-reason = "No unit test suite configured yet. Enable and set a command when you add one."
+enabled = true
+command = "python3 scripts/test_sync_safety.py"
 when = ["changed", "scheduled", "manual"]
 inputs = ["repository"]
 

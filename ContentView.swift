@@ -134,6 +134,11 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var isCarriedOver: Bool {
         carriedFromDate != nil
     }
+
+    var hasHandwriting: Bool {
+        guard let drawing = try? PKDrawing(data: drawingData) else { return false }
+        return !drawing.strokes.isEmpty
+    }
 }
 
 struct CustomTaskTab: Identifiable, Codable, Hashable {
@@ -463,7 +468,9 @@ enum CustomTaskTabError: LocalizedError {
 // TaskManager
 // ==========================================
 
+@MainActor
 class TaskManager: ObservableObject {
+    static let shared = TaskManager()
     @Published var tasks: [TaskItem] = []
     @Published var customTabs: [CustomTaskTab] = []
     @Published var collapsedPeriods: Set<Period> = []
@@ -474,10 +481,15 @@ class TaskManager: ObservableObject {
     private var notificationSyncTask: Task<Void, Never>?
     private let notificationManager = TaskNotificationManager.shared
     private let stateFileName = "planner_state_v1.json"
+    private(set) var syncService: PlannerCloudSync!
+    private var workspaceGeneration = UUID()
     private let legacyTaskFileName = "tasks_v15.json"
     
     init() {
         loadState()
+        syncService = PlannerCloudSync(initial: PlannerState(tabs: customTabs, tasks: tasks))
+        syncService.onStateChanged = { [weak self] state in self?.applySynchronizedState(state) }
+        applySynchronizedState(syncService.currentState)
         refreshForActiveState()
     }
     
@@ -559,6 +571,8 @@ class TaskManager: ObservableObject {
     
     // OCR処理（ダークモード対応）
     func convertHandwrittenToDigitalText(from drawingData: Data, for taskID: UUID) {
+        let generation = workspaceGeneration
+        let isDarkMode = UIScreen.main.traitCollection.userInterfaceStyle == .dark
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let drawing: PKDrawing
@@ -567,7 +581,7 @@ class TaskManager: ObservableObject {
             } catch {
                 self.presentError(
                     title: "文字認識を開始できませんでした",
-                    message: "手書きデータを読み取れませんでした。描画し直してから、もう一度お試しください。",
+                    message: "手書きの内容を読み取れませんでした。書き直してから、もう一度お試しください。",
                     underlyingError: error
                 )
                 return
@@ -575,7 +589,9 @@ class TaskManager: ObservableObject {
             
             if drawing.strokes.isEmpty {
                 DispatchQueue.main.async {
-                    if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
+                    if self.workspaceGeneration == generation,
+                       let index = self.tasks.firstIndex(where: { $0.id == taskID }),
+                       self.tasks[index].drawingData == drawingData {
                         self.tasks[index].recognizedText = ""
                         self.saveState()
                         self.reconcileNotifications()
@@ -590,7 +606,6 @@ class TaskManager: ObservableObject {
             let imageSize = CGSize(width: width + 20, height: height + 20)
             
             // 現在のモードを確認して背景色を決定
-            let isDarkMode = UIScreen.main.traitCollection.userInterfaceStyle == .dark
             let backgroundColor: UIColor = isDarkMode ? .black : .white
             
             let renderer = UIGraphicsImageRenderer(size: imageSize)
@@ -604,7 +619,7 @@ class TaskManager: ObservableObject {
             guard let cgImage = image.cgImage else {
                 self.presentError(
                     title: "文字認識に失敗しました",
-                    message: "手書き画像を作成できませんでした。描画は保存されています。"
+                    message: "手書き画像を作成できませんでした。手書きの内容は保存されています。"
                 )
                 return
             }
@@ -613,7 +628,7 @@ class TaskManager: ObservableObject {
                 if let error = error {
                     self.presentError(
                         title: "文字認識に失敗しました",
-                        message: "描画は保存されています。しばらくしてから、もう一度手書き内容を編集してください。",
+                        message: "手書きの内容は保存されています。しばらくしてから、もう一度手書き内容を編集してください。",
                         underlyingError: error
                     )
                     return
@@ -622,14 +637,16 @@ class TaskManager: ObservableObject {
                 guard let observations = request.results as? [VNRecognizedTextObservation] else {
                     self.presentError(
                         title: "文字認識に失敗しました",
-                        message: "認識結果を取得できませんでした。描画は保存されています。"
+                        message: "認識結果を取得できませんでした。手書きの内容は保存されています。"
                     )
                     return
                 }
                 let resultText = observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
                 
                 DispatchQueue.main.async {
-                    if let index = self.tasks.firstIndex(where: { $0.id == taskID }) {
+                    if self.workspaceGeneration == generation,
+                       let index = self.tasks.firstIndex(where: { $0.id == taskID }),
+                       self.tasks[index].drawingData == drawingData {
                         self.tasks[index].recognizedText = resultText
                         self.saveState()
                         self.reconcileNotifications()
@@ -646,7 +663,7 @@ class TaskManager: ObservableObject {
             } catch {
                 self.presentError(
                     title: "文字認識に失敗しました",
-                    message: "描画は保存されています。しばらくしてから、もう一度手書き内容を編集してください。",
+                    message: "手書きの内容は保存されています。しばらくしてから、もう一度手書き内容を編集してください。",
                     underlyingError: error
                 )
             }
@@ -659,15 +676,16 @@ class TaskManager: ObservableObject {
         }
     }
     
+    @discardableResult
     func addTask(
         in period: Period,
         scope: TaskListScope = .allToday,
         referenceDate: Date = Date()
-    ) {
+    ) -> UUID? {
         if let tabID = scope.customTabID,
            !customTabs.contains(where: { $0.id == tabID }) {
             reportTabError(CustomTaskTabError.tabNotFound)
-            return
+            return nil
         }
 
         let calendar = Calendar.current
@@ -692,6 +710,7 @@ class TaskManager: ObservableObject {
         )
         withAnimation { tasks.append(task) }
         saveState()
+        return task.id
     }
     
     func delete(_ task: TaskItem) {
@@ -754,26 +773,29 @@ class TaskManager: ObservableObject {
     }
 
     func restoreTasks(from backup: PlannerBackup) throws {
-        try backup.validate()
-        let restoredState = PlannerState(tabs: backup.tabs, tasks: backup.tasks)
-        try writeState(restoredState)
+        try syncService.importBackup(backup)
+    }
 
+    private func applySynchronizedState(_ state: PlannerState) {
+        workspaceGeneration = UUID()
         ocrTimers.values.forEach { $0.invalidate() }
         ocrTimers.removeAll()
-        withAnimation {
-            customTabs = backup.tabs
-            tasks = backup.tasks
+        customTabs = state.tabs
+        tasks = state.tasks
+        do {
+            if syncService.isWorkspaceReady { try writeState(state) }
         }
-        performDailyRollover()
-        reconcileNotifications(
-            requestAuthorization: tasks.contains { $0.notificationLeadMinutes != nil }
-        )
+        catch {
+            presentError(title: "互換用データを保存できませんでした",
+                         message: "同期用の保存領域には残っています。", underlyingError: error)
+        }
+        reconcileNotifications()
     }
 
     func reportBackupError(_ error: Error) {
         presentError(
             title: "バックアップを処理できませんでした",
-            message: "現在の予定は変更していません。ファイルを確認して、もう一度お試しください。",
+            message: "ファイルを確認して、もう一度お試しください。復元前に作成した退避データは設定から書き出せます。",
             underlyingError: error
         )
     }
@@ -823,10 +845,10 @@ class TaskManager: ObservableObject {
         
         ocrTimers[id]?.invalidate()
         ocrTimers[id] = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
-            self?.convertHandwrittenToDigitalText(from: data, for: id)
+            Task { @MainActor in self?.convertHandwrittenToDigitalText(from: data, for: id) }
         }
         
-        saveState()
+        saveState(drawingUpdate: true)
     }
     
     func tasksFor(
@@ -924,6 +946,7 @@ class TaskManager: ObservableObject {
             let end = start.addingTimeInterval(duration)
 
             carriedTasks.append(TaskItem(
+                id: .plannerCarryover(series: seriesID, day: today, calendar: calendar),
                 drawingData: latest.drawingData,
                 isCompleted: false,
                 isImportant: latest.isImportant,
@@ -949,12 +972,14 @@ class TaskManager: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
     
-    func saveState() {
+    func saveState(drawingUpdate: Bool = false) {
         do {
-            try writeState(PlannerState(tabs: customTabs, tasks: tasks))
+            let state = PlannerState(tabs: customTabs, tasks: tasks)
+            try syncService?.saveLocal(state, drawingUpdate: drawingUpdate)
+            try writeState(state)
         } catch {
             presentError(
-                title: "タスクを保存できませんでした",
+                title: "予定を保存できませんでした",
                 message: "端末の空き容量とストレージへのアクセス状態を確認してください。直前の変更が次回起動時に失われる可能性があります。",
                 underlyingError: error
             )
@@ -988,7 +1013,7 @@ class TaskManager: ObservableObject {
             tasks = legacyTasks
         } catch {
             presentError(
-                title: "保存したタスクを読み込めませんでした",
+                title: "保存した予定を読み込めませんでした",
                 message: "保存データは変更せずに残しています。アプリを再起動しても解決しない場合は、データが破損している可能性があります。",
                 underlyingError: error
             )
@@ -1007,6 +1032,7 @@ class TaskManager: ObservableObject {
     func refreshForActiveState() {
         performDailyRollover()
         reconcileNotifications()
+        Task { await syncService?.refreshIfNeeded() }
     }
 
     private func reconcileNotifications(requestAuthorization: Bool = false) {
@@ -1037,7 +1063,7 @@ class TaskManager: ObservableObject {
         }
     }
 
-    private func presentError(
+    nonisolated private func presentError(
         title: String,
         message: String,
         underlyingError: Error? = nil,
@@ -1117,7 +1143,7 @@ private final class TaskCanvasView: ToolPickerCanvasView {
 
 }
 
-private final class WindowToolPickerEntry: NSObject, PKToolPickerObserver {
+private final class WindowToolPickerEntry: NSObject, PKToolPickerObserver, UIGestureRecognizerDelegate {
     weak var window: UIWindow?
     weak var activeCanvas: PKCanvasView?
     let toolPicker = PKToolPicker()
@@ -1127,6 +1153,34 @@ private final class WindowToolPickerEntry: NSObject, PKToolPickerObserver {
         self.window = window
         super.init()
         toolPicker.addObserver(self)
+        let outsideTap = UITapGestureRecognizer(target: self, action: #selector(dismissPalette))
+        outsideTap.cancelsTouchesInView = false
+        outsideTap.delaysTouchesBegan = false
+        outsideTap.delaysTouchesEnded = false
+        outsideTap.delegate = self
+        window.addGestureRecognizer(outsideTap)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let window, let activeCanvas else { return false }
+        // A canvas switch must keep its first touch, and palette controls must stay interactive.
+        let point = touch.location(in: window)
+        for canvas in canvases.allObjects where canvas.window === window && !canvas.isHidden {
+            if canvas.bounds.contains(canvas.convert(point, from: window)) { return false }
+        }
+        if toolPicker.frameObscured(in: window).contains(point) { return false }
+        return activeCanvas.isFirstResponder
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    @objc private func dismissPalette(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, let canvas = activeCanvas else { return }
+        _ = canvas.resignFirstResponder()
+        PencilToolPickerRegistry.shared.hide(for: canvas)
     }
 
     func toolPickerSelectedToolItemDidChange(_ toolPicker: PKToolPicker) {
@@ -1366,13 +1420,34 @@ private enum SidebarDropTarget: Hashable {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject var store = TaskManager()
+    @StateObject var store = TaskManager.shared
     @StateObject var storeManager = StoreManager()
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
     @State private var selectedDestination: SidebarDestination = .today
     @State private var tabEditorMode: TabEditorMode?
     @State private var pendingTabDeletion: CustomTaskTab?
     @State private var targetedDropTarget: SidebarDropTarget?
+    @AppStorage("planner.guide.v1.dismissed") private var guideDismissed = false
+    @AppStorage("planner.guide.v1.taskID") private var guideTaskID = ""
+    @AppStorage("planner.guide.v1.notificationSetupCompleted") private var guideNotificationSetupCompleted = false
+    @State private var isGuideActive = false
+
+    private var guidedTask: TaskItem? {
+        let candidates = store.tasks.filter {
+            $0.id.uuidString == guideTaskID || $0.seriesID.uuidString == guideTaskID
+        }
+        // Follow the current carryover instead of pointing at an uneditable past day.
+        return candidates.first { Calendar.current.isDateInToday($0.startDate) }
+            ?? candidates.first { $0.isCompleted }
+    }
+
+    private var guideStep: PlannerGuideStep? {
+        guard isGuideActive else { return nil }
+        guard let task = guidedTask else { return .add }
+        if task.isCompleted { return guideNotificationSetupCompleted ? .finished : .notifications }
+        return task.hasHandwriting ? .complete : .write
+    }
     
     private var activeErrorAlert: Binding<AppAlertMessage?> {
         Binding(
@@ -1389,10 +1464,13 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(
+            columnVisibility: $columnVisibility,
+            preferredCompactColumn: $preferredCompactColumn
+        ) {
             List {
                 Section("メイン") {
-                    Button { selectedDestination = .today } label: {
+                    Button { navigate(to: .today) } label: {
                         Label("今日", systemImage: "calendar")
                     }
                     .dropDestination(for: TaskDragPayload.self) { payloads, _ in
@@ -1411,7 +1489,7 @@ struct ContentView: View {
                 Section {
                     ForEach(store.customTabs) { tab in
                         Button {
-                            selectedDestination = .customTab(tab.id)
+                            navigate(to: .customTab(tab.id))
                         } label: {
                             HStack {
                                 Label(tab.name, systemImage: "folder")
@@ -1466,10 +1544,10 @@ struct ContentView: View {
                     Section("履歴") {
                         ForEach(store.pastDates, id: \.self) { date in
                             Button {
-                                selectedDestination = .history(date)
+                                navigate(to: .history(date))
                             } label: {
                                 Label(
-                                    date.formatted(date: .abbreviated, time: .omitted),
+                                    date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(Locale(identifier: "ja_JP"))),
                                     systemImage: "clock.arrow.circlepath"
                                 )
                             }
@@ -1477,36 +1555,57 @@ struct ContentView: View {
                     }
                 }
                 Section {
-                    Button { selectedDestination = .settings } label: {
+                    Button { navigate(to: .settings) } label: {
                         Label("設定", systemImage: "gear")
                     }
                 }
             }
             .navigationTitle("メニュー")
         } detail: {
-            switch selectedDestination {
-            case .today:
-                TodayView(store: store)
-            case .customTab(let id):
-                if let tab = store.tab(for: id) {
+            PlannerWorkspaceGate(service: store.syncService) {
+            NavigationStack {
+                switch selectedDestination {
+                case .today:
                     TodayView(
                         store: store,
-                        scope: .customTab(tab.id),
-                        title: tab.name
+                        guideStep: guideStep,
+                        guideTaskID: guidedTask?.id,
+                        onGuideTaskAdded: { guideTaskID = $0.uuidString },
+                        onDismissGuide: dismissGuide,
+                        onNotificationSetupCompleted: { guideNotificationSetupCompleted = true }
                     )
-                } else {
-                    ContentUnavailableView("タブが見つかりません", systemImage: "folder.badge.questionmark")
+                case .customTab(let id):
+                    if let tab = store.tab(for: id) {
+                        TodayView(
+                            store: store,
+                            scope: .customTab(tab.id),
+                            title: tab.name
+                        )
+                    } else {
+                        ContentUnavailableView("タブが見つかりません", systemImage: "folder.badge.questionmark")
+                    }
+                case .history(let date):
+                    HistoryView(store: store, date: date)
+                case .settings:
+                    SettingsView(store: store, storeManager: storeManager, onRestartGuide: restartGuide)
                 }
-            case .history(let date):
-                HistoryView(store: store, date: date)
-            case .settings:
-                SettingsView(store: store, storeManager: storeManager)
+            }
+            .id(selectedDestination)
             }
         }
         .alert(item: activeErrorAlert) { makeAlert(for: $0) }
+        .onAppear {
+            guard !guideDismissed else { return }
+            if store.tasks.isEmpty || !guideTaskID.isEmpty {
+                isGuideActive = true
+            } else {
+                // Existing planners retain their normal start screen after updating.
+                guideDismissed = true
+            }
+        }
         .sheet(item: $tabEditorMode) { mode in
             TabEditorView(store: store, mode: mode) { tab in
-                selectedDestination = .customTab(tab.id)
+                navigate(to: .customTab(tab.id))
             }
         }
         .confirmationDialog(
@@ -1529,11 +1628,13 @@ struct ContentView: View {
                 pendingTabDeletion = nil
             }
         } message: { _ in
-            Text("タスク本体は削除せず、すべての所属を解除します。")
+            Text("予定は削除せず、このタブから外します。")
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 store.refreshForActiveState()
+            } else {
+                store.syncService.flushDraft()
             }
         }
         .onChange(of: store.customTabs) { _, tabs in
@@ -1542,6 +1643,26 @@ struct ContentView: View {
                 selectedDestination = .today
             }
         }
+    }
+
+    private func dismissGuide() {
+        isGuideActive = false
+        guideDismissed = true
+        guideTaskID = ""
+    }
+
+    private func navigate(to destination: SidebarDestination) {
+        selectedDestination = destination
+        preferredCompactColumn = .detail
+    }
+
+    private func restartGuide() {
+        guideNotificationSetupCompleted = false
+        guideTaskID = ""
+        guideDismissed = false
+        isGuideActive = true
+        navigate(to: .today)
+        columnVisibility = .detailOnly
     }
 
     private func handleTaskDrop(_ payloads: [TaskDragPayload], to tabID: UUID?) -> Bool {
@@ -1689,9 +1810,15 @@ private struct TabEditorView: View {
 }
 
 struct TodayView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var store: TaskManager
     let scope: TaskListScope
     let title: String
+    let guideStep: PlannerGuideStep?
+    let guideTaskID: UUID?
+    let onGuideTaskAdded: (UUID) -> Void
+    let onDismissGuide: () -> Void
+    let onNotificationSetupCompleted: () -> Void
     @StateObject private var canvasController = CanvasSessionController()
     @State private var search = ""
     @FocusState private var isSearchFocused: Bool
@@ -1699,54 +1826,121 @@ struct TodayView: View {
     init(
         store: TaskManager,
         scope: TaskListScope = .allToday,
-        title: String = "今日"
+        title: String = "今日",
+        guideStep: PlannerGuideStep? = nil,
+        guideTaskID: UUID? = nil,
+        onGuideTaskAdded: @escaping (UUID) -> Void = { _ in },
+        onDismissGuide: @escaping () -> Void = {},
+        onNotificationSetupCompleted: @escaping () -> Void = {}
     ) {
         self.store = store
         self.scope = scope
         self.title = title
+        self.guideStep = guideStep
+        self.guideTaskID = guideTaskID
+        self.onGuideTaskAdded = onGuideTaskAdded
+        self.onDismissGuide = onDismissGuide
+        self.onNotificationSetupCompleted = onNotificationSetupCompleted
     }
-    
+
+    private var todayTasks: [TaskItem] {
+        store.tasks.filter { Calendar.current.isDateInToday($0.startDate) && scope.contains($0) }
+    }
+
+    private var searchQuery: String {
+        PlannerTaskSearch.normalizedQuery(search)
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             PlannerBackground()
-            
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(Period.allCases, id: \.self) { period in
-                        PeriodSection(
-                            store: store,
-                            canvasController: canvasController,
-                            period: period,
-                            search: search,
-                            scope: scope
-                        )
-                    }
-                    CompletedSection(
-                        store: store,
-                        canvasController: canvasController,
-                        search: search,
-                        scope: scope
-                    )
+
+            VStack(spacing: 0) {
+                if searchQuery.isEmpty, !dynamicTypeSize.isAccessibilitySize,
+                   let guideStep, guideStep != .add {
+                    guideCard(for: guideStep)
+                        .frame(maxWidth: 820)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 100)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            if searchQuery.isEmpty {
+                                PlannerDayHeader(
+                                    date: Date(), total: todayTasks.count,
+                                    completed: todayTasks.filter(\.isCompleted).count
+                                )
+                                PlannerSyncStatusLine(service: store.syncService)
+                                if let guideStep,
+                                   guideStep == .add || dynamicTypeSize.isAccessibilitySize {
+                                    guideCard(for: guideStep)
+                                }
+                            }
+
+                            if !searchQuery.isEmpty {
+                                PlannerSearchResults(store: store, query: searchQuery)
+                            } else if todayTasks.isEmpty {
+                                if guideStep != .add {
+                                    PlannerEmptyState(
+                                        isCustomTab: scope.customTabID != nil,
+                                        addTask: addTaskForCurrentPeriod
+                                    )
+                                }
+                            } else {
+                                ForEach(Period.allCases, id: \.self) { period in
+                                    if guideStep == nil || !store.tasksFor(
+                                        date: Date(), period: period, search: searchQuery,
+                                        completionState: false, scope: scope
+                                    ).isEmpty {
+                                        PeriodSection(
+                                            store: store, canvasController: canvasController,
+                                            period: period, search: searchQuery, scope: scope
+                                        )
+                                    }
+                                }
+                                if !store.completedTasksFor(date: Date(), search: searchQuery, scope: scope).isEmpty {
+                                    CompletedSection(
+                                        store: store, canvasController: canvasController,
+                                        search: searchQuery, scope: scope
+                                    )
+                                }
+                            }
+                        }
+                        .frame(maxWidth: 820)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 8)
+                        .padding(.bottom, 110)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .onChange(of: guideTaskID) { _, id in
+                        if let id { proxy.scrollTo(id, anchor: .center) }
+                    }
+                }
             }
-            
-            if search.isEmpty {
-                addTaskButton
-                    .padding(24)
+
+            if searchQuery.isEmpty && !todayTasks.isEmpty {
+                addTaskButton.padding(24)
             }
         }
         .navigationTitle(title)
-        .searchable(text: $search, prompt: "検索")
+        .searchable(text: $search, prompt: "今日・過去の予定を検索")
         .searchFocused($isSearchFocused)
         .onChange(of: isSearchFocused) { _, isFocused in
-            if isFocused {
-                canvasController.releaseInputFocus()
-            }
+            if isFocused { canvasController.releaseInputFocus() }
         }
-        .onDisappear {
+        .onChange(of: guideStep) { _, step in
+            if step == .finished || step == .notifications { canvasController.releaseInputFocus() }
+        }
+        .onDisappear { canvasController.releaseInputFocus() }
+    }
+
+    private func guideCard(for step: PlannerGuideStep) -> some View {
+        PlannerGuideCard(step: step, addTask: addTaskForCurrentPeriod,
+                         notificationSetupCompleted: onNotificationSetupCompleted) {
             canvasController.releaseInputFocus()
+            onDismissGuide()
         }
     }
 
@@ -1770,8 +1964,7 @@ struct TodayView: View {
                     .frame(width: 52, height: 52)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay {
-                        Circle()
-                            .stroke(Color(UIColor.separator).opacity(0.35), lineWidth: 0.5)
+                        Circle().stroke(Color(UIColor.separator).opacity(0.35), lineWidth: 0.5)
                     }
                     .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
             }
@@ -1781,12 +1974,12 @@ struct TodayView: View {
     }
 
     private func addTaskForCurrentPeriod() {
+        canvasController.releaseInputFocus()
         let now = Date()
-        store.addTask(
-            in: store.getPeriod(now),
-            scope: scope,
-            referenceDate: now
-        )
+        if let id = store.addTask(in: store.getPeriod(now), scope: scope, referenceDate: now),
+           guideStep == .add {
+            onGuideTaskAdded(id)
+        }
     }
 }
 
@@ -1819,32 +2012,42 @@ struct PeriodSection: View {
                     canvasController: canvasController,
                     showsTabBadge: scope == .allToday
                 )
+                .id(task.id)
             }
         }
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var periodHeader: some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
+                Image(systemName: period.icon)
+                    .accessibilityHidden(true)
                 Text(period.rawValue)
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+
+                if store.getPeriod(Date()) == period {
+                    Text("いま")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.08), in: Capsule())
+                }
 
                 Spacer()
 
                 if !tasks.isEmpty {
                     Text(tasks.count, format: .number)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal)
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            Divider()
-                .overlay(Color(UIColor.separator))
-                .padding(.horizontal)
         }
     }
 }
@@ -1857,6 +2060,8 @@ struct CompletedSection: View {
     let date: Date
     let isReadOnly: Bool
     let allowsCompletion: Bool
+    let focusedTaskID: UUID?
+    @State private var isSearchCollapsed = false
 
     init(
         store: TaskManager,
@@ -1865,7 +2070,8 @@ struct CompletedSection: View {
         scope: TaskListScope,
         date: Date = Date(),
         isReadOnly: Bool = false,
-        allowsCompletion: Bool = true
+        allowsCompletion: Bool = true,
+        focusedTaskID: UUID? = nil
     ) {
         self.store = store
         self.canvasController = canvasController
@@ -1874,6 +2080,11 @@ struct CompletedSection: View {
         self.date = date
         self.isReadOnly = isReadOnly
         self.allowsCompletion = allowsCompletion
+        self.focusedTaskID = focusedTaskID
+    }
+
+    private var isCollapsed: Bool {
+        focusedTaskID == nil ? store.isCompletedCollapsed : isSearchCollapsed
     }
 
     var tasks: [TaskItem] {
@@ -1883,7 +2094,11 @@ struct CompletedSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                store.toggleCompletedCollapse()
+                if focusedTaskID != nil {
+                    isSearchCollapsed.toggle()
+                } else {
+                    store.toggleCompletedCollapse()
+                }
             } label: {
                 HStack {
                     Image(systemName: "checkmark.circle.fill")
@@ -1893,9 +2108,9 @@ struct CompletedSection: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text("\(tasks.count)")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Image(systemName: store.isCompletedCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1910,7 +2125,7 @@ struct CompletedSection: View {
                 .overlay(Color(UIColor.separator))
                 .padding(.horizontal)
 
-            if !store.isCompletedCollapsed {
+            if !isCollapsed {
                 if tasks.isEmpty {
                     Text("完了した予定はありません")
                         .font(.subheadline)
@@ -1927,6 +2142,12 @@ struct CompletedSection: View {
                             allowsCompletion: allowsCompletion,
                             showsTabBadge: scope == .allToday
                         )
+                        .id(task.id)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(task.id == focusedTaskID ? Color.accentColor : .clear, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
             }
@@ -1938,58 +2159,79 @@ struct HistoryView: View {
     @ObservedObject var store: TaskManager
     @StateObject private var canvasController = CanvasSessionController()
     let date: Date
+    var focusedTaskID: UUID? = nil
+    @State private var search = ""
+    @FocusState private var isSearchFocused: Bool
+
+    private var searchQuery: String { PlannerTaskSearch.normalizedQuery(search) }
+    private var isReadOnly: Bool { !Calendar.current.isDateInToday(date) }
 
     var body: some View {
         ZStack {
             PlannerBackground()
-
-            ScrollView {
-                VStack(spacing: 20) {
-                    ForEach(Period.allCases, id: \.self) { period in
-                        let periodTasks = store.tasksFor(
-                            date: date,
-                            period: period,
-                            completionState: false
-                        )
-                        if !periodTasks.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Image(systemName: period.icon).foregroundStyle(.secondary)
-                                    Text(period.rawValue).font(.title3.bold())
-                                    Spacer()
-                                    Text("\(periodTasks.count)")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                .padding(.horizontal)
-
-                                ForEach(periodTasks) { task in
-                                    TaskRowView(
-                                        task: task,
-                                        store: store,
-                                        canvasController: canvasController,
-                                        isReadOnly: true,
-                                        allowsCompletion: true
-                                    )
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 20) {
+                        if !searchQuery.isEmpty {
+                            PlannerSearchResults(store: store, query: searchQuery)
+                        } else {
+                            ForEach(Period.allCases, id: \.self) { period in
+                                let periodTasks = store.tasksFor(
+                                    date: date, period: period, completionState: false
+                                )
+                                if !periodTasks.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack {
+                                            Image(systemName: period.icon).foregroundStyle(.secondary)
+                                            Text(period.rawValue).font(.title3.bold())
+                                            Spacer()
+                                            Text("\(periodTasks.count)").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        .padding(.horizontal)
+                                        ForEach(periodTasks) { task in
+                                            TaskRowView(
+                                                task: task, store: store, canvasController: canvasController,
+                                                isReadOnly: isReadOnly, allowsCompletion: true,
+                                                showsTabBadge: true
+                                            )
+                                            .id(task.id)
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 16)
+                                                    .stroke(task.id == focusedTaskID ? Color.accentColor : .clear, lineWidth: 2)
+                                                    .allowsHitTesting(false)
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                            CompletedSection(
+                                store: store, canvasController: canvasController, search: "",
+                                scope: .allToday, date: date, isReadOnly: isReadOnly,
+                                allowsCompletion: true, focusedTaskID: focusedTaskID
+                            )
                         }
                     }
-
-                    CompletedSection(
-                        store: store,
-                        canvasController: canvasController,
-                        search: "",
-                        scope: .allToday,
-                        date: date,
-                        isReadOnly: true,
-                        allowsCompletion: true
-                    )
+                    .frame(maxWidth: 820)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.vertical)
+                .task(id: focusedTaskID) {
+                    if let focusedTaskID {
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(focusedTaskID, anchor: .center)
+                    }
+                }
             }
         }
-        .navigationTitle(date.formatted(date: .long, time: .omitted))
+        .navigationTitle(date.formatted(Date.FormatStyle(date: .long, time: .omitted).locale(Locale(identifier: "ja_JP"))))
+        .searchable(text: $search, prompt: "今日・過去の予定を検索")
+        .searchFocused($isSearchFocused)
+        .onChange(of: isSearchFocused) { _, focused in
+            if focused { canvasController.releaseInputFocus() }
+        }
+        .onDisappear { canvasController.releaseInputFocus() }
     }
 }
 
@@ -2015,6 +2257,7 @@ private enum SettingsAlert: Identifiable {
 struct SettingsView: View {
     @ObservedObject var store: TaskManager
     @ObservedObject var storeManager: StoreManager
+    var onRestartGuide: () -> Void = {}
     @State private var activeAlert: SettingsAlert?
     @State private var isPurchasing = false
     @State private var isExportingBackup = false
@@ -2058,21 +2301,26 @@ struct SettingsView: View {
             } header: {
                 Text("アプリ情報")
             }
-            
-            // 開発者支援
+
             Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("このアプリを気に入っていただけましたら、開発者を支援してください！")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    
-                    if storeManager.isLoading {
-                        HStack {
-                            ProgressView()
-                            Text("読み込み中...")
-                                .foregroundColor(.secondary)
-                        }
-                    } else if let product = storeManager.products.first {
+                Button(action: onRestartGuide) {
+                    Label("はじめての使い方", systemImage: "questionmark.circle")
+                }
+                .accessibilityIdentifier("settings.restartGuide")
+            } header: {
+                Text("使い方")
+            } footer: {
+                Text("予定を追加して、手書きし、完了にするまでを試せます。今ある予定はそのまま残ります。")
+            }
+            
+            // 購入可能なチップがある場合だけ支援項目を表示する。
+            if let product = storeManager.products.first {
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("このアプリを気に入っていただけたら、開発者への支援をお願いします。")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+
                         Button {
                             isPurchasing = true
                             Task {
@@ -2100,19 +2348,17 @@ struct SettingsView: View {
                             .cornerRadius(12)
                         }
                         .disabled(isPurchasing)
-                    } else {
-                        Text("支援機能は現在利用できません")
-                            .foregroundColor(.secondary)
-                            .font(.caption)
                     }
+                    .padding(.vertical, 8)
+                } header: {
+                    Text("開発者を支援")
+                } footer: {
+                    Text("チップは任意です。アプリの改善に役立てます。")
                 }
-                .padding(.vertical, 8)
-            } header: {
-                Text("開発者を支援")
-            } footer: {
-                Text("チップは任意です。アプリの改善に役立てます。")
             }
             
+            PlannerSyncSettingsSection(service: store.syncService)
+
             // データ管理
             Section {
                 Button {
@@ -2145,7 +2391,7 @@ struct SettingsView: View {
             } header: {
                 Text("データ管理")
             } footer: {
-                Text("バックアップはiCloud Driveなどに手動保存できます。履歴削除では今日の予定は削除されません。")
+                Text("バックアップには現在の予定とタブを書き出します。復元すると現在のデータを退避し、別の予定として追加します。削除した予定は「削除した予定・変更履歴」から復元できます。")
             }
             
             // クレジット
@@ -2204,13 +2450,13 @@ struct SettingsView: View {
             case .thankYou:
                 return Alert(
                     title: Text("ありがとうございます！"),
-                    message: Text("開発者を支援していただき、誠にありがとうございます！"),
+                    message: Text("開発者へのご支援、ありがとうございます！"),
                     dismissButton: .default(Text("OK"))
                 )
             case .deleteHistory:
                 return Alert(
                     title: Text("履歴を削除しますか？"),
-                    message: Text("\(store.deletableTaskCount)件のタスクが削除されます。この操作は取り消せません。"),
+                    message: Text("\(store.deletableTaskCount)件の予定が削除されます。iCloud同期中は他の端末にも反映されます。削除後も設定から復元できます。"),
                     primaryButton: .destructive(Text("削除")) {
                         store.deleteOldTasks()
                     },
@@ -2219,8 +2465,8 @@ struct SettingsView: View {
             case .confirmRestore:
                 return Alert(
                     title: Text("バックアップを復元しますか？"),
-                    message: Text("バックアップ内の\(pendingRestore?.tasks.count ?? 0)件の予定と\(pendingRestore?.tabs.count ?? 0)個のタブで、現在のデータをすべて置き換えます。"),
-                    primaryButton: .destructive(Text("全置換")) {
+                    message: Text("バックアップ内の\(pendingRestore?.tasks.count ?? 0)件の予定と\(pendingRestore?.tabs.count ?? 0)個のタブを追加します。現在の予定は削除しません。復元前のデータも端末に退避します。iCloud同期中は追加した予定が他の端末にも反映されます。"),
+                    primaryButton: .default(Text("追加して復元")) {
                         guard let backup = pendingRestore else { return }
                         do {
                             try store.restoreTasks(from: backup)
@@ -2244,10 +2490,10 @@ struct SettingsView: View {
                     message: Text("選択した保存先にJSONファイルを保存しました。"),
                     dismissButton: .default(Text("OK"))
                 )
-            case .restoreSucceeded(let taskCount, let tabCount):
+            case .restoreSucceeded(let taskCount, _):
                 return Alert(
                     title: Text("バックアップを復元しました"),
-                    message: Text("\(taskCount)件の予定と\(tabCount)個のタブでデータを置き換えました。"),
+                    message: Text("\(taskCount)件の予定を別の予定として追加しました。同じ名前のタブは既存のタブを使用します。"),
                     dismissButton: .default(Text("OK"))
                 )
             }
@@ -2284,6 +2530,8 @@ private struct TaskDragSourceModifier: ViewModifier {
 }
 
 struct TaskRowView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let task: TaskItem
     @ObservedObject var store: TaskManager
     @ObservedObject var canvasController: CanvasSessionController
@@ -2293,7 +2541,70 @@ struct TaskRowView: View {
     @State private var showTimePicker = false
     @State private var localDrawingData: Data
     @State private var pulseScale: CGFloat = 1.0
-    
+
+    private var timeLabel: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                Text(task.startDate, style: .time).fixedSize()
+                Text("–")
+                Text(task.endDate, style: .time).fixedSize()
+                editTimeIcon
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(task.startDate, style: .time).fixedSize()
+                    editTimeIcon
+                }
+                HStack(spacing: 4) {
+                    Text("〜")
+                    Text(task.endDate, style: .time).fixedSize()
+                }
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .monospacedDigit()
+    }
+
+    @ViewBuilder
+    private var editTimeIcon: some View {
+        if !isReadOnly {
+            Image(systemName: "pencil")
+                .font(.caption)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var taskIndicators: some View {
+        HStack(spacing: 8) {
+            if task.isImportant {
+                Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+            }
+            if task.notificationLeadMinutes != nil {
+                Image(systemName: "bell.fill").foregroundStyle(.blue).font(.caption)
+            }
+            if task.isCarriedOver {
+                Text("繰越")
+                    .font(.caption2.bold())
+                    .foregroundColor(.blue)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+            if showsTabBadge, let tab = store.tab(for: task.customTabID) {
+                Label(tab.name, systemImage: "folder.fill")
+                    .font(.caption2.bold())
+                    .foregroundColor(.blue)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+        }
+        .font(.caption)
+    }
+
     init(
         task: TaskItem,
         store: TaskManager,
@@ -2310,157 +2621,24 @@ struct TaskRowView: View {
         self.showsTabBadge = showsTabBadge
         self._localDrawingData = State(initialValue: task.drawingData)
     }
-    
+
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            // 完了ボタン with パルスエフェクト
-            ZStack {
-                // パルスエフェクト（完了時のみ表示）
-                if pulseScale > 1.0 {
-                    Circle()
-                        .fill(Color.green.opacity(0.3))
-                        .frame(width: 30, height: 30)
-                        .scaleEffect(pulseScale)
-                        .opacity(Double(2 - pulseScale))
-                }
-                
-                // チェックマーク
-                Button {
-                    guard allowsCompletion else { return }
-                    if !task.isCompleted {
-                        // パルスエフェクト発動
-                        pulseScale = 1.0
-                        withAnimation(.easeOut(duration: 0.5)) {
-                            pulseScale = 2.0
-                        }
-                        // リセット
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                            pulseScale = 1.0
-                        }
-                    }
-                    store.toggleCompletion(task)
-                } label: {
-                    Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
-                        .font(.title2)
-                        .foregroundColor(task.isCompleted ? .green : .gray)
-                        .scaleEffect(pulseScale > 1.0 ? 1.2 : 1.0)
-                        .animation(.spring(response: 0.3, dampingFraction: 0.5), value: pulseScale)
-                }
-                .disabled(!allowsCompletion)
-            }
-            .frame(width: 40, height: 40)
-            .padding(.top, 8)
-            
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    guard !isReadOnly else { return }
-                    canvasController.releaseInputFocus()
-                    showTimePicker = true
-                } label: {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text(task.startDate, style: .time)
-                        Text("~")
-                        Text(task.endDate, style: .time)
-                        if task.isImportant {
-                            Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
-                        }
-                        if task.notificationLeadMinutes != nil {
-                            Image(systemName: "bell.fill").foregroundStyle(.blue).font(.caption)
-                        }
-                        if task.isCarriedOver {
-                            Text("繰越")
-                                .font(.caption2.bold())
-                                .foregroundColor(.blue)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.blue.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
-                        if showsTabBadge, let tab = store.tab(for: task.customTabID) {
-                            Label(tab.name, systemImage: "folder.fill")
-                                .font(.caption2.bold())
-                                .foregroundColor(.blue)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.blue.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
+                        completionControl
+                        Spacer()
+                        taskActions
                     }
-                    .font(.caption)
-                    .foregroundColor(.blue)
+                    taskContent
                 }
-                .disabled(isReadOnly)
-                
-                ZStack(alignment: .bottomLeading) {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color(UIColor.secondarySystemBackground))
-                    
-                    CanvasView(
-                        taskID: task.id,
-                        data: $localDrawingData,
-                        isCompleted: task.isCompleted || isReadOnly,
-                        sessionController: isReadOnly ? nil : canvasController,
-                        onUpdate: { newData in
-                            guard !isReadOnly else { return }
-                            localDrawingData = newData
-                            store.updateDrawing(id: task.id, data: newData)
-                        }
-                    )
-                    .opacity(task.isCompleted ? 0.5 : 1)
-                    
-                    if !task.recognizedText.isEmpty {
-                        Text(task.recognizedText)
-                            .font(.caption)
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.8))
-                            .cornerRadius(8)
-                            .padding(8)
-                    }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    completionControl
+                    taskContent
+                    taskActions
                 }
-                .frame(height: task.height)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(
-                            canvasController.activeTaskID == task.id && !isReadOnly
-                                ? Color.accentColor
-                                : Color(UIColor.separator).opacity(0.35),
-                            lineWidth: canvasController.activeTaskID == task.id && !isReadOnly ? 1.5 : 0.5
-                        )
-                }
-            }
-            
-            if !isReadOnly {
-                Menu {
-                    Button {
-                        store.toggleImportance(task)
-                    } label: {
-                        Label(task.isImportant ? "重要を解除" : "重要にする",
-                              systemImage: task.isImportant ? "star.slash" : "star")
-                    }
-                    Button(role: .destructive) {
-                        store.delete(task)
-                    } label: {
-                        Label("削除", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.headline)
-                        .foregroundColor(.gray)
-                        .padding(8)
-                }
-                // PKCanvasView must remain first responder while drawing so that
-                // PencilKit can own the tool picker. Release that focus as soon
-                // as the menu press begins, before iPadOS presents the menu and
-                // attempts to restore a software input view for the responder.
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            canvasController.releaseInputFocus()
-                        }
-                )
             }
         }
         .padding(.horizontal)
@@ -2471,8 +2649,26 @@ struct TaskRowView: View {
                 .padding(.leading, 64)
                 .padding(.horizontal)
         }
-        .modifier(TaskDragSourceModifier(task: task, isEnabled: !isReadOnly))
-        .contextMenu {
+        .onChange(of: task.drawingData) { _, newDrawingData in
+            if localDrawingData != newDrawingData {
+                localDrawingData = newDrawingData
+            }
+        }
+        .sheet(isPresented: $showTimePicker) {
+            ScheduleEditorView(task: task, store: store)
+        }
+    }
+
+
+    private var taskActions: some View {
+        VStack(spacing: 4) {
+            moreMenu
+            if !isReadOnly { dragHandle }
+        }
+    }
+
+    private var dragHandle: some View {
+        Menu {
             if !isReadOnly {
                 if store.customTabs.isEmpty {
                     Button("作成したタブはありません") { }
@@ -2504,14 +2700,177 @@ struct TaskRowView: View {
                     }
                 }
             }
+        } label: {
+            Image(systemName: "line.3.horizontal")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .onChange(of: task.drawingData) { _, newDrawingData in
-            if localDrawingData != newDrawingData {
-                localDrawingData = newDrawingData
+        .accessibilityLabel("予定をタブへ移動")
+        .accessibilityHint("長押ししてタブへドラッグするか、タップして移動先を選んでください")
+        .accessibilityIdentifier("task.drag.\(task.id.uuidString)")
+        .modifier(TaskDragSourceModifier(task: task, isEnabled: !isReadOnly))
+    }
+
+    private var completionControl: some View {
+        // 完了ボタン with パルスエフェクト
+        ZStack {
+            // パルスエフェクト（完了時のみ表示）
+            if pulseScale > 1.0 {
+                Circle()
+                    .fill(Color.green.opacity(0.3))
+                    .frame(width: 30, height: 30)
+                    .scaleEffect(pulseScale)
+                    .opacity(Double(2 - pulseScale))
+            }
+
+            // チェックマーク
+            Button {
+                guard allowsCompletion else { return }
+                if !task.isCompleted && !reduceMotion {
+                    // パルスエフェクト発動
+                    pulseScale = 1.0
+                    withAnimation(.easeOut(duration: 0.5)) {
+                        pulseScale = 2.0
+                    }
+                    // リセット
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        pulseScale = 1.0
+                    }
+                }
+                store.toggleCompletion(task)
+            } label: {
+                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundColor(task.isCompleted ? .green : .gray)
+                    .scaleEffect(pulseScale > 1.0 ? 1.2 : 1.0)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.5), value: pulseScale)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!allowsCompletion)
+            .accessibilityLabel(task.isCompleted ? "完了を取り消す" : "予定を完了にする")
+            .accessibilityValue(task.isCompleted ? "完了" : "未完了")
+            .accessibilityIdentifier("task.complete.\(task.id.uuidString)")
+        }
+        .frame(width: 44, height: 44)
+        .padding(.top, 8)
+    }
+
+    private var taskContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if isReadOnly {
+                timeLabel
+                    .foregroundStyle(.primary)
+            } else {
+                Button {
+                    canvasController.releaseInputFocus()
+                    showTimePicker = true
+                } label: {
+                    timeLabel
+                        .foregroundStyle(Color.accentColor)
+                        .frame(minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("時間と通知を編集")
+                .accessibilityValue("\(task.startDate.formatted(date: .omitted, time: .shortened))から\(task.endDate.formatted(date: .omitted, time: .shortened))")
+            }
+
+            if task.isImportant || task.notificationLeadMinutes != nil || task.isCarriedOver
+                || (showsTabBadge && store.tab(for: task.customTabID) != nil) {
+                taskIndicators
+            }
+
+            ZStack(alignment: .bottomLeading) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(UIColor.systemGroupedBackground))
+
+                if !task.hasHandwriting && !isReadOnly && !task.isCompleted {
+                    Text("ここに予定を手書き")
+                        .font(.subheadline)
+                        .lineLimit(2)
+                        .foregroundStyle(.secondary)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+
+                CanvasView(
+                    taskID: task.id,
+                    data: $localDrawingData,
+                    isCompleted: task.isCompleted || isReadOnly,
+                    sessionController: isReadOnly ? nil : canvasController,
+                    onUpdate: { newData in
+                        guard !isReadOnly else { return }
+                        localDrawingData = newData
+                        store.updateDrawing(id: task.id, data: newData)
+                    }
+                )
+                .opacity(task.isCompleted ? 0.5 : 1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(
+                    task.recognizedText.isEmpty
+                        ? "手書きの予定。文字は認識されていません"
+                        : "手書きの予定: \(task.recognizedText)"
+                )
+
+            }
+            .frame(height: task.height)
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(
+                        canvasController.activeTaskID == task.id && !isReadOnly
+                            ? Color.accentColor
+                            : Color(UIColor.separator).opacity(0.35),
+                        lineWidth: canvasController.activeTaskID == task.id && !isReadOnly ? 1.5 : 0.5
+                    )
+            }
+
+            if !task.recognizedText.isEmpty {
+                Label(task.recognizedText, systemImage: "text.viewfinder")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
             }
         }
-        .sheet(isPresented: $showTimePicker) {
-            ScheduleEditorView(task: task, store: store)
+    }
+
+    @ViewBuilder
+    private var moreMenu: some View {
+        if !isReadOnly {
+            Menu {
+                Button {
+                    store.toggleImportance(task)
+                } label: {
+                    Label(task.isImportant ? "重要を解除" : "重要にする",
+                          systemImage: task.isImportant ? "star.slash" : "star")
+                }
+                Button(role: .destructive) {
+                    store.delete(task)
+                } label: {
+                    Label("削除", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("予定のその他の操作")
+            // PKCanvasView must remain first responder while drawing so that
+            // PencilKit can own the tool picker. Release that focus as soon
+            // as the menu press begins, before iPadOS presents the menu and
+            // attempts to restore a software input view for the responder.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        canvasController.releaseInputFocus()
+                    }
+            )
         }
     }
 

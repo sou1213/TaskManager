@@ -7,20 +7,28 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		100000000000000000000109 /* PlannerSyncViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000211 /* PlannerSyncViews.swift */; };
+		100000000000000000000108 /* PlannerCloudSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000210 /* PlannerCloudSync.swift */; };
+		100000000000000000000107 /* PlannerSyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000209 /* PlannerSyncStore.swift */; };
+		100000000000000000000106 /* PlannerPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000208 /* PlannerPresentation.swift */; };
 		100000000000000000000101 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000201 /* ContentView.swift */; };
 		100000000000000000000102 /* MyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000202 /* MyApp.swift */; };
 		100000000000000000000103 /* ScheduleEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000203 /* ScheduleEditorView.swift */; };
 		100000000000000000000104 /* TaskNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000204 /* TaskNotificationManager.swift */; };
-		100000000000000000000105 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000205 /* Assets.xcassets */; };
+		100000000000000000000105 /* TaskManager/Resources/Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000205 /* TaskManager/Resources/Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		100000000000000000000211 /* PlannerSyncViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlannerSyncViews.swift; sourceTree = "<group>"; };
+		100000000000000000000210 /* PlannerCloudSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlannerCloudSync.swift; sourceTree = "<group>"; };
+		100000000000000000000209 /* PlannerSyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlannerSyncStore.swift; sourceTree = "<group>"; };
+		100000000000000000000208 /* PlannerPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlannerPresentation.swift; sourceTree = "<group>"; };
 		100000000000000000000201 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		100000000000000000000202 /* MyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyApp.swift; sourceTree = "<group>"; };
 		100000000000000000000203 /* ScheduleEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScheduleEditorView.swift; sourceTree = "<group>"; };
 		100000000000000000000204 /* TaskNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskNotificationManager.swift; sourceTree = "<group>"; };
-		100000000000000000000205 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = TaskManager/Resources/Assets.xcassets; sourceTree = "<group>"; };
-		100000000000000000000206 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = TaskManager/Info.plist; sourceTree = "<group>"; };
+		100000000000000000000205 /* TaskManager/Resources/Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = TaskManager/Resources/Assets.xcassets; sourceTree = "<group>"; };
+		100000000000000000000206 /* TaskManager/Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = TaskManager/Info.plist; sourceTree = "<group>"; };
 		100000000000000000000207 /* TaskManager.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TaskManager.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -49,6 +57,10 @@
 			children = (
 				100000000000000000000202 /* MyApp.swift */,
 				100000000000000000000201 /* ContentView.swift */,
+				100000000000000000000208 /* PlannerPresentation.swift */,
+				100000000000000000000211 /* PlannerSyncViews.swift */,
+				100000000000000000000210 /* PlannerCloudSync.swift */,
+				100000000000000000000209 /* PlannerSyncStore.swift */,
 				100000000000000000000203 /* ScheduleEditorView.swift */,
 				100000000000000000000204 /* TaskNotificationManager.swift */,
 			);
@@ -58,8 +70,8 @@
 		100000000000000000000303 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
-				100000000000000000000205 /* Assets.xcassets */,
-				100000000000000000000206 /* Info.plist */,
+				100000000000000000000205 /* TaskManager/Resources/Assets.xcassets */,
+				100000000000000000000206 /* TaskManager/Info.plist */,
 			);
 			name = Resources;
 			sourceTree = "<group>";
@@ -105,6 +117,7 @@
 					100000000000000000000401 = {
 						CreatedOnToolsVersion = 26.0;
 						ProvisioningStyle = Automatic;
+						SystemCapabilities = { com.apple.iCloud = { enabled = 1; }; com.apple.Push = { enabled = 1; }; com.apple.BackgroundModes = { enabled = 1; }; };
 					};
 				};
 			};
@@ -132,7 +145,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				100000000000000000000105 /* Assets.xcassets in Resources */,
+				100000000000000000000105 /* TaskManager/Resources/Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -145,6 +158,10 @@
 			files = (
 				100000000000000000000102 /* MyApp.swift in Sources */,
 				100000000000000000000101 /* ContentView.swift in Sources */,
+				100000000000000000000106 /* PlannerPresentation.swift in Sources */,
+				100000000000000000000109 /* PlannerSyncViews.swift in Sources */,
+				100000000000000000000108 /* PlannerCloudSync.swift in Sources */,
+				100000000000000000000107 /* PlannerSyncStore.swift in Sources */,
 				100000000000000000000103 /* ScheduleEditorView.swift in Sources */,
 				100000000000000000000104 /* TaskNotificationManager.swift in Sources */,
 			);
@@ -274,8 +291,11 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_ENTITLEMENTS = TaskManager/TaskManager.entitlements;
 				CURRENT_PROJECT_VERSION = 1;
+				APS_ENVIRONMENT = development;
 				DEVELOPMENT_ASSET_PATHS = "";
+				DEVELOPMENT_TEAM = KADLY425HC;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = TaskManager/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -299,8 +319,11 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_ENTITLEMENTS = TaskManager/TaskManager.entitlements;
 				CURRENT_PROJECT_VERSION = 1;
+				APS_ENVIRONMENT = production;
 				DEVELOPMENT_ASSET_PATHS = "";
+				DEVELOPMENT_TEAM = KADLY425HC;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = TaskManager/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

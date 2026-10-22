@@ -49,5 +49,10 @@
 ## TaskManager Checks
 
 - The build phase runs `xcodebuild` for the shared Xcode project and generic iOS simulator with code signing disabled. CI runs on macOS.
-- There is no automated app test target in the current project. Keep test phases disabled until a real suite exists. A successful build does not verify runtime behavior.
+- The unit phase runs `scripts/test_sync_safety.py`, compiling the production revision store and backup decoder against deterministic multi-replica scenarios. There is no XCTest app target. These checks do not exercise CKSyncEngine, provisioning, real PencilKit rendering or native file-provider interactions. A successful build does not verify runtime behavior.
 - For changes to handwriting, notifications, storage migration, or backup, run focused manual checks from `docs/` on a relevant simulator or iPad in addition to the configured build.
+- For planner presentation or onboarding, follow `docs/planner-first-run-guide.md`: verify real add/draw/complete transitions, skip/replay/relaunch behavior, existing-data preservation, compact navigation, light/dark appearance and accessibility text sizes.
+
+- For global task search, follow `docs/planner-global-search.md`: verify cross-date/tab/completion results, focused original-day navigation and retained queries using isolated fixture storage.
+
+- For CloudKit, follow `docs/cloudkit-sync.md`. Signed iPhone/iPad acceptance remains required; simulator fixtures cannot establish cloud delivery or account-change correctness in the service.

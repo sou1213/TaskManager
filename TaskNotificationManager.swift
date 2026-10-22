@@ -22,14 +22,9 @@ final class TaskNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         tasks: [TaskItem],
         requestAuthorization: Bool
     ) async throws -> NotificationReconcileOutcome {
-        var settings = await center.notificationSettings()
+        let status = try await authorizationStatus(requestAuthorization: requestAuthorization)
 
-        if settings.authorizationStatus == .notDetermined, requestAuthorization {
-            _ = try await center.requestAuthorization(options: [.alert, .sound])
-            settings = await center.notificationSettings()
-        }
-
-        switch settings.authorizationStatus {
+        switch status {
         case .authorized, .provisional, .ephemeral:
             break
         case .denied:
@@ -59,6 +54,17 @@ final class TaskNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         }
 
         return .synchronized
+    }
+
+    func authorizationStatus(requestAuthorization: Bool = false) async throws -> UNAuthorizationStatus {
+        var settings = await center.notificationSettings()
+
+        if settings.authorizationStatus == .notDetermined, requestAuthorization {
+            _ = try await center.requestAuthorization(options: [.alert, .sound])
+            settings = await center.notificationSettings()
+        }
+
+        return settings.authorizationStatus
     }
 
     private func makeRequest(for task: TaskItem, now: Date) -> UNNotificationRequest? {

@@ -470,7 +470,7 @@ struct ScheduleEditorView: View {
                 .padding(.vertical, 8)
             }
 
-            Text("Apple Pencil専用の入力欄です。認識しにくい場合は「ホイール」へ切り替えてください。")
+            Text("Apple Pencil専用の入力欄です。うまく読み取れないときは「ホイール」に切り替えてみてください。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -638,7 +638,7 @@ struct ScheduleEditorView: View {
                 }
 
                 if customLeadMinutes == nil {
-                    Label("カスタム通知は1分以上で設定してください。", systemImage: "exclamationmark.triangle.fill")
+                    Label("カスタム通知は開始時刻の1分以上前に設定してください。", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundColor(.red)
                 }
