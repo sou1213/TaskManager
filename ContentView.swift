@@ -1821,6 +1821,7 @@ struct TodayView: View {
     let onNotificationSetupCompleted: () -> Void
     @StateObject private var canvasController = CanvasSessionController()
     @State private var search = ""
+    @State private var addedTaskID: UUID?
     @FocusState private var isSearchFocused: Bool
 
     init(
@@ -1917,6 +1918,9 @@ struct TodayView: View {
                     .onChange(of: guideTaskID) { _, id in
                         if let id { proxy.scrollTo(id, anchor: .center) }
                     }
+                    .onChange(of: addedTaskID) { _, id in
+                        if let id { withAnimation { proxy.scrollTo(id, anchor: .center) } }
+                    }
                 }
             }
 
@@ -1952,6 +1956,7 @@ struct TodayView: View {
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(Color.primary)
                     .frame(width: 52, height: 52)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .circle)
@@ -1967,6 +1972,7 @@ struct TodayView: View {
                         Circle().stroke(Color(UIColor.separator).opacity(0.35), lineWidth: 0.5)
                     }
                     .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("現在の時間帯に予定を追加")
@@ -1976,9 +1982,11 @@ struct TodayView: View {
     private func addTaskForCurrentPeriod() {
         canvasController.releaseInputFocus()
         let now = Date()
-        if let id = store.addTask(in: store.getPeriod(now), scope: scope, referenceDate: now),
-           guideStep == .add {
+        guard let id = store.addTask(in: store.getPeriod(now), scope: scope, referenceDate: now) else { return }
+        if guideStep == .add {
             onGuideTaskAdded(id)
+        } else {
+            addedTaskID = id
         }
     }
 }
