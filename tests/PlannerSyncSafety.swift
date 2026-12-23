@@ -9,6 +9,32 @@ func expectFailure(_ name: String, _ operation: () throws -> Void) throws {
     do { try operation() } catch { checks += 1; print("PASS: \(name)"); return }
     print("FAIL: \(name) did not throw"); exit(1)
 }
+
+// Keep wire keys literal so a change to the encoder cannot hide a compatibility break.
+let legacyStateJSON = Data("""
+{
+    "version": 1, "tabs": [],
+    "tasks": [{
+        "id": "914EECC5-BE34-4724-AF04-B22602447C67", "drawingData": "AQID",
+        "isCompleted": false, "isImportant": true, "startDate": 0, "endDate": 3600,
+        "height": 120, "recognizedText": "legacy"
+    }]
+}
+""".utf8)
+let legacyState = try JSONDecoder().decode(PlannerState.self, from: legacyStateJSON)
+try legacyState.validate()
+let migrated = legacyState.migratedToCurrentVersion
+let reloaded = try JSONDecoder().decode(PlannerState.self, from: JSONEncoder().encode(migrated))
+try check(reloaded.version == PlannerState.supportedVersion && reloaded.tasks == legacyState.tasks
+          && reloaded.tasks.first?.drawingData == Data([1, 2, 3]), "legacy state survives migration and reload")
+
+let legacyBackupJSON = Data(#"{"version":1,"createdAt":"2023-11-14T22:13:20Z","tasks":[]}"#.utf8)
+let legacyBackup = try PlannerBackupDocument.decode(legacyBackupJSON)
+try check(legacyBackup.version == 1 && legacyBackup.tabs.isEmpty, "backup without tabs is still readable")
+try expectFailure("malformed backup JSON rejected") {
+    _ = try PlannerBackupDocument.decode(Data("{".utf8))
+}
+
 let root = FileManager.default.temporaryDirectory.appendingPathComponent("sync-safety-" + UUID().uuidString)
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: root) }
