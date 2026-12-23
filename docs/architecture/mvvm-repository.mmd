@@ -1,0 +1,16 @@
+%% Target architecture. Keep the compact SVG layout in sync with these relationships.
+flowchart TB
+    subgraph screens["Screens"]
+        direction LR
+        today[TodayView] <--> todayVM[TodayViewModel]
+        history[HistoryView] <--> historyVM[HistoryViewModel]
+        settings[SettingsView] <--> settingsVM[SettingsViewModel]
+    end
+    todayVM <--> contract[PlannerRepositoryProtocol]
+    historyVM <--> contract
+    settingsVM <--> contract
+    contract <-->|App| repo[PlannerRepository]
+    contract <-->|Tests and previews| mock[MockPlannerRepository]
+    repo <-->|Read and write| disk[Local storage]
+    repo <-->|Sync| cloud[CloudKit]
+    repo --- models["Shared models · TaskItem · CustomTaskTab · PlannerState"]
