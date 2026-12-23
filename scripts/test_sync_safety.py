@@ -9,19 +9,37 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--fixture-dir', type=Path)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
-source = (root / 'ContentView.swift').read_text()
-models = source[source.index('struct TaskItem:'):source.index('private extension UTType')]
-models += source[source.index('struct PlannerState:'):source.index('enum Period:')]
-# Only PencilKit rendering is stubbed: the tests compare opaque drawing bytes, not recognition/rendering.
-models = 'import Foundation\nimport SwiftUI\nimport UniformTypeIdentifiers\nstruct PKDrawing { var strokes: [Int] = []; init(data: Data) throws {} }\n' + models
+models = root / 'TaskManager' / 'Models'
+sources = [
+    models / 'TaskItem.swift',
+    models / 'CustomTaskTab.swift',
+    models / 'PlannerState.swift',
+    models / 'PlannerBackup.swift',
+    models / 'TaskListScope.swift',
+    root / 'TaskManager' / 'PlannerBackupDocument.swift',
+    root / 'PlannerSyncStore.swift',
+]
+
 with tempfile.TemporaryDirectory(prefix='planner-sync-safety-') as folder:
     folder = Path(folder)
-    (folder / 'Models.swift').write_text(models)
+    # The tests compare opaque drawing bytes, so keep the PencilKit rendering stub.
+    drawing_stub = folder / 'PKDrawing.swift'
+    drawing_stub.write_text(
+        'import Foundation\n'
+        'struct PKDrawing {\n'
+        '    var strokes: [Int] = []\n'
+        '    init(data: Data) throws {}\n'
+        '}\n'
+    )
     case_file = 'MakeSyncFixture.swift' if args.fixture_dir else 'PlannerSyncSafety.swift'
-    (folder / 'main.swift').write_text((root / 'tests' / case_file).read_text())
+    main = folder / 'main.swift'
+    main.write_text((root / 'tests' / case_file).read_text())
     binary = folder / 'sync-safety'
-    subprocess.run(['swiftc', str(folder / 'Models.swift'), str(root / 'PlannerSyncStore.swift'),
-                    str(folder / 'main.swift'), '-o', str(binary)], check=True)
+    subprocess.run(
+        ['swiftc', '-D', 'PLANNER_SYNC_SAFETY_TESTS',
+         *map(str, sources), str(drawing_stub), str(main), '-o', str(binary)],
+        check=True,
+    )
     command = [str(binary)]
     if args.fixture_dir:
         command.append(str(args.fixture_dir.resolve()))
