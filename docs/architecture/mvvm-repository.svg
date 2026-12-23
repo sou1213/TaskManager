@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="794" viewBox="0 0 720 794" role="img" aria-labelledby="title desc">
+  <title id="title">TaskManager · Target MVVM architecture</title>
+  <desc id="desc">Each view exchanges actions and state with its view model. A shared repository contract connects the screens to either the live repository or an isolated test double. Only the live repository reads local storage and syncs with CloudKit.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; font-size: 24px; font-weight: 500; fill: #152841; text-anchor: middle; }
+    .label { font-size: 19px; font-weight: 700; letter-spacing: 1.6px; }
+    .note { font-size: 20px; fill: #475b72; }
+    .link { fill: none; stroke: #465c77; stroke-width: 2.6; stroke-linejoin: round; stroke-linecap: round; }
+    .light { fill: white; font-size: 27px; font-weight: 600; }
+  </style>
+  <rect width="720" height="794" rx="20" fill="#f7f9fc"/>
+  <rect x="20" y="20" width="274" height="226" rx="16" fill="#def0ff"/>
+  <rect x="374" y="20" width="326" height="226" rx="16" fill="#eae6ff"/>
+  <text x="157" y="57" class="label" style="fill:#005286">VIEW</text>
+  <text x="537" y="57" class="label" style="fill:#51409a">VIEWMODEL</text>
+  <text x="157" y="108">TodayView</text>
+  <text x="157" y="162">HistoryView</text>
+  <text x="157" y="216">SettingsView</text>
+  <text x="537" y="108">TodayViewModel</text>
+  <text x="537" y="162">HistoryViewModel</text>
+  <text x="537" y="216">SettingsViewModel</text>
+  <g class="link">
+    <path d="M304 100H364 M312 92l-8 8 8 8 M356 92l8 8-8 8"/>
+    <path d="M304 154H364 M312 146l-8 8 8 8 M356 146l8 8-8 8"/>
+    <path d="M304 208H364 M312 200l-8 8 8 8 M356 200l8 8-8 8"/>
+    <path d="M460 246V315m-8-8 8 8 8-8 M606 315V246m-8 8 8-8 8 8"/>
+  </g>
+  <text x="401" y="287" class="note">Actions</text>
+  <text x="548" y="287" class="note">Updates</text>
+  <rect x="20" y="316" width="680" height="74" rx="15" fill="#1a3355"/>
+  <text x="360" y="362" class="light">PlannerRepositoryProtocol</text>
+  <g class="link">
+    <path d="M185 392V449 M177 400l8-8 8 8 M177 441l8 8 8-8"/>
+    <path d="M535 392V449 M527 400l8-8 8 8 M527 441l8 8 8-8"/>
+  </g>
+  <rect x="20" y="451" width="330" height="100" rx="15" fill="#d3f3e8"/>
+  <text x="185" y="487" class="label" style="fill:#06634d">APP</text>
+  <text x="185" y="527">PlannerRepository</text>
+  <rect x="370" y="451" width="330" height="100" rx="15" fill="#eef1f7" stroke="#92a2b9" stroke-dasharray="6 5"/>
+  <text x="535" y="487" class="label">TESTS &amp; PREVIEWS</text>
+  <text x="535" y="527">MockPlannerRepository</text>
+  <g class="link">
+    <path d="M185 552V631 M177 560l8-8 8 8 M177 623l8 8 8-8"/>
+    <path d="M267 552V591H535V631 M259 560l8-8 8 8 M527 623l8 8 8-8"/>
+  </g>
+  <text x="102" y="598" class="note">Read / write</text>
+  <text x="578" y="605" class="note">Sync</text>
+  <g fill="white" stroke="#b2c3d8" stroke-width="1.5">
+    <rect x="20" y="633" width="330" height="62" rx="14"/>
+    <rect x="370" y="633" width="330" height="62" rx="14"/>
+  </g>
+  <text x="185" y="672">Local storage</text>
+  <text x="535" y="672">CloudKit</text>
+  <text x="360" y="735" class="label">SHARED MODELS</text>
+  <text x="360" y="770">TaskItem · CustomTaskTab · PlannerState</text>
+</svg>
